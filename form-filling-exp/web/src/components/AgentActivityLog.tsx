@@ -55,6 +55,16 @@ function LogIcon({ type }: { type: AgentLogEntry['type'] }) {
 
 export default function AgentActivityLog({ entries, currentStatus, isStreaming }: AgentActivityLogProps) {
   const [isExpanded, setIsExpanded] = useState(false);
+  const [expandedEntries, setExpandedEntries] = useState<Set<string>>(new Set());
+
+  const toggleEntry = (id: string) => {
+    setExpandedEntries((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   if (entries.length === 0 && !isStreaming) {
     return null;
@@ -104,10 +114,14 @@ export default function AgentActivityLog({ entries, currentStatus, isStreaming }
       {isExpanded && (
         <div className="border-t border-border max-h-[300px] overflow-y-auto">
           <div className="p-3 space-y-1">
-            {entries.map((entry, idx) => (
+            {entries.map((entry, idx) => {
+              const isEntryExpanded = expandedEntries.has(entry.id);
+              const hasMore = entry.details || entry.content.length > 80;
+              return (
               <div
                 key={entry.id}
-                className="flex items-start gap-2 py-1.5 px-2 rounded-lg hover:bg-background-secondary/50 transition-colors animate-fadeIn"
+                className={`flex items-start gap-2 py-1.5 px-2 rounded-lg transition-colors animate-fadeIn ${hasMore ? 'cursor-pointer hover:bg-background-secondary/70' : 'hover:bg-background-secondary/50'}`}
+                onClick={() => hasMore && toggleEntry(entry.id)}
               >
                 <LogIcon type={entry.type} />
                 <div className="flex-1 min-w-0">
@@ -117,26 +131,36 @@ export default function AgentActivityLog({ entries, currentStatus, isStreaming }
                       entry.type === 'complete' ? 'text-success' :
                       entry.type === 'tool_call' ? 'text-accent' :
                       'text-foreground-secondary'
-                    }`}>
+                    } ${!isEntryExpanded ? 'truncate' : 'whitespace-pre-wrap break-words'}`}>
                       {entry.content}
                     </span>
-                    <span className="text-xs text-foreground-muted">
+                    <span className="text-xs text-foreground-muted flex-shrink-0">
                       {formatTime(entry.timestamp)}
                     </span>
                   </div>
                   {entry.details && (
-                    <p className="text-xs text-foreground-muted mt-0.5 font-mono truncate">
+                    <p className={`text-xs text-foreground-muted mt-0.5 font-mono ${isEntryExpanded ? 'whitespace-pre-wrap break-words' : 'truncate'}`}>
                       {entry.details}
                     </p>
                   )}
                 </div>
 
-                {/* Step number */}
-                <span className="text-xs text-foreground-muted tabular-nums">
-                  #{idx + 1}
-                </span>
+                <div className="flex items-center gap-1.5 flex-shrink-0">
+                  <span className="text-xs text-foreground-muted tabular-nums">
+                    #{idx + 1}
+                  </span>
+                  {hasMore && (
+                    <svg
+                      className={`w-3 h-3 text-foreground-muted transition-transform ${isEntryExpanded ? 'rotate-180' : ''}`}
+                      fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                    >
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                    </svg>
+                  )}
+                </div>
               </div>
-            ))}
+              );
+            })}
 
             {/* Current streaming indicator */}
             {isStreaming && (

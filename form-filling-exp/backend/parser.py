@@ -4,6 +4,8 @@ File parsing module using LlamaParse.
 Provides functionality to parse various file types (PDF, PPTX, DOCX, images)
 into markdown format for use as context in the form-filling agent.
 """
+from __future__ import annotations
+
 
 import asyncio
 import os

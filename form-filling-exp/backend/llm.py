@@ -1,22 +1,23 @@
 """
 LLM integration for mapping natural language instructions to form fields.
 
-Uses the native Anthropic SDK with structured outputs (beta).
-Reference: https://platform.claude.com/docs/en/build-with-claude/structured-outputs
-
-This module handles the "AI" part - understanding what the user wants
-and mapping it to specific form fields.
+Uses the Anthropic Bedrock client (anthropic[bedrock]) which authenticates
+via standard AWS credentials (AWS CLI profile, env vars, or IAM role).
 
 Edit this file to:
-- Change the model (claude-sonnet-4-5, claude-opus-4-5, etc.)
+- Change BEDROCK_MODEL_ID or set the BEDROCK_MODEL_ID env var
 - Customize the prompts
 - Add validation/retry logic
 """
+from __future__ import annotations
 
+
+import json
 import os
+import re
 from typing import Union
 
-import anthropic
+from anthropic import AnthropicBedrock
 from pydantic import BaseModel, Field
 
 from pdf_processor import DetectedField
@@ -44,30 +45,25 @@ class FormEdits(BaseModel):
 # Configuration
 # ============================================================================
 
-def get_client(api_key: str | None = None) -> anthropic.Anthropic:
+# Bedrock cross-region inference model ID.
+# Override via BEDROCK_MODEL_ID env var.
+# Common IDs:
+#   us.anthropic.claude-3-5-sonnet-20241022-v2:0  (Claude 3.5 Sonnet v2)
+#   us.anthropic.claude-3-5-haiku-20241022-v1:0   (Claude 3.5 Haiku)
+DEFAULT_MODEL = os.environ.get(
+    "BEDROCK_MODEL_ID", "us.anthropic.claude-3-5-sonnet-20241022-v2:0"
+)
+AWS_REGION = os.environ.get("AWS_REGION", "us-east-1")
+
+
+def get_client() -> AnthropicBedrock:
     """
-    Get the Anthropic client.
+    Get an Anthropic Bedrock client.
 
-    Args:
-        api_key: Optional API key. If not provided, falls back to ANTHROPIC_API_KEY env var.
-
-    Returns:
-        Configured Anthropic client instance.
+    Authentication is handled automatically via the standard AWS credential
+    chain (AWS CLI profile, environment variables, or IAM role).
     """
-    # Use provided key or fall back to env var
-    key = api_key or os.environ.get("ANTHROPIC_API_KEY")
-
-    if not key:
-        raise ValueError(
-            "Anthropic API key is required. "
-            "Either pass api_key parameter or set ANTHROPIC_API_KEY environment variable."
-        )
-
-    return anthropic.Anthropic(api_key=key)
-
-
-# Default model - structured outputs supported on Sonnet 4.5, Opus 4.5, Haiku 4.5
-DEFAULT_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-5")
+    return AnthropicBedrock(aws_region=AWS_REGION)
 
 
 # ============================================================================
@@ -80,25 +76,23 @@ def map_instructions_to_fields(
     model: str = DEFAULT_MODEL,
 ) -> list[dict]:
     """
-    Use LLM to map natural language instructions to specific form field edits.
-    
-    Uses Anthropic's structured outputs beta with Pydantic models.
-    
+    Use Claude on Bedrock to map natural language instructions to form field edits.
+
     Args:
         instructions: Natural language description of what to fill
             e.g., "My name is John Doe, I live at 123 Main St, and I agree to the terms"
         fields: List of detected form fields from the PDF
-        model: Claude model to use (must support structured outputs)
-        
+        model: Bedrock model ID to use
+
     Returns:
         List of edits: [{"field_id": str, "value": str|bool}, ...]
     """
     if not fields:
         return []
-    
+
     # Build field descriptions for the LLM
     field_descriptions = _build_field_descriptions(fields)
-    
+
     prompt = f"""You are a form-filling assistant. Given a list of form fields from a PDF and user instructions, determine which fields should be filled with what values.
 
 ## Available Form Fields:
@@ -117,32 +111,46 @@ Rules:
 - For dropdowns: use one of the available options that best matches the user's intent
 - Match field_id exactly as shown above
 
-Return the edits."""
+Respond ONLY with a valid JSON object in this exact format (no markdown, no explanation):
+{{"edits": [{{"field_id": "<field_id>", "value": "<value>"}}]}}"""
 
     client = get_client()
-    
-    # Use the structured outputs beta with .parse() for Pydantic support
-    response = client.beta.messages.parse(
+
+    response = client.messages.create(
         model=model,
         max_tokens=1024,
-        betas=["structured-outputs-2025-11-13"],
-        messages=[
-            {"role": "user", "content": prompt}
-        ],
-        output_format=FormEdits,
+        messages=[{"role": "user", "content": prompt}],
     )
-    
-    # Extract the parsed Pydantic model
-    result: FormEdits = response.parsed_output
-    
-    # Validate field_ids exist
+
+    response_text = response.content[0].text.strip()
+
+    # Parse JSON from the response (strip any markdown fences if present)
+    json_match = re.search(r'\{.*\}', response_text, re.DOTALL)
+    if not json_match:
+        print(f"[LLM] Warning: no JSON found in response: {response_text[:200]}")
+        return []
+
+    try:
+        data = json.loads(json_match.group())
+    except json.JSONDecodeError as exc:
+        print(f"[LLM] Warning: failed to parse JSON: {exc}")
+        return []
+
+    raw_edits = data.get("edits", [])
+
+    # Validate field_ids exist and coerce boolean strings
     valid_field_ids = {f.field_id for f in fields}
-    edits = [
-        {"field_id": edit.field_id, "value": edit.value}
-        for edit in result.edits
-        if edit.field_id in valid_field_ids
-    ]
-    
+    edits = []
+    for edit in raw_edits:
+        field_id = edit.get("field_id", "")
+        value = edit.get("value", "")
+        if field_id not in valid_field_ids:
+            continue
+        # Coerce string booleans
+        if isinstance(value, str) and value.lower() in ("true", "false"):
+            value = value.lower() == "true"
+        edits.append({"field_id": field_id, "value": value})
+
     return edits
 
 
@@ -226,7 +234,7 @@ if __name__ == "__main__":
     
     print("Testing LLM integration with Anthropic structured outputs...")
     print(f"Model: {DEFAULT_MODEL}")
-    print("Beta: structured-outputs-2025-11-13")
+    print("Backend: AWS Bedrock (uses AWS credentials)")
     
     # Create some dummy fields for testing
     test_fields = [

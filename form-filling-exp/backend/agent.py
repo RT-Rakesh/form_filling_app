@@ -1,60 +1,54 @@
 """
-Agent-based form filling using the Claude Agent SDK.
+Agent-based form filling using AWS Bedrock via boto3.
 
-Uses ClaudeSDKClient with custom tools defined via @tool decorator.
+Uses the Bedrock converse_stream API with a custom agentic tool-use loop.
+Claude is accessed via AWS Bedrock - authentication uses the standard AWS
+credential chain (AWS CLI profile, env vars, or IAM role).
 
-Reference:
-- https://platform.claude.com/docs/en/agent-sdk/overview
-- https://platform.claude.com/docs/en/agent-sdk/python
-
-Install:
-    pip install claude-agent-sdk
+Relevant env vars:
+    AWS_REGION          - AWS region (default: us-east-1)
+    BEDROCK_MODEL_ID    - Bedrock model ID
+                          (default: us.anthropic.claude-3-5-sonnet-20241022-v2:0)
 """
+from __future__ import annotations
+
 
 import asyncio
 import json
+import os
 import re
 import sys
 from pathlib import Path
 from typing import Any
 
-# Try to import the Claude Agent SDK
-try:
-    from claude_agent_sdk import (
-        ClaudeSDKClient,
-        ClaudeAgentOptions,
-        tool,
-        create_sdk_mcp_server,
-        AssistantMessage,
-        UserMessage,
-        SystemMessage,
-        ResultMessage,
-        TextBlock,
-        ToolUseBlock,
-        ToolResultBlock,
-    )
-    AGENT_SDK_AVAILABLE = True
-    AGENT_SDK_ERROR = None
-    print("[Agent] Claude Agent SDK loaded successfully")
-except ImportError as e:
-    AGENT_SDK_AVAILABLE = False
-    AGENT_SDK_ERROR = (
-        f"{e}. "
-        "Install with: pip install claude-agent-sdk"
-    )
-    ClaudeSDKClient = None
-    ClaudeAgentOptions = None
-    tool = None
-    create_sdk_mcp_server = None
-    AssistantMessage = None
-    UserMessage = None
-    SystemMessage = None
-    ResultMessage = None
-    TextBlock = None
-    ToolUseBlock = None
-    ToolResultBlock = None
-    print(f"[Agent] WARNING: Claude Agent SDK not available: {e}")
-    print("[Agent] Install with: pip install claude-agent-sdk")
+import boto3
+
+# Bedrock agent mode is always available when boto3 is installed
+AGENT_SDK_AVAILABLE = True
+AGENT_SDK_ERROR = None
+print("[Agent] Bedrock agent mode ready (boto3)")
+
+# ---------------------------------------------------------------------------
+# No-op stubs so the existing @tool-decorated function definitions work
+# unchanged – the actual dispatch is handled via BEDROCK_TOOL_SPECS / TOOL_REGISTRY
+# ---------------------------------------------------------------------------
+def tool(name, description=None, input_schema=None):  # noqa: E302
+    """No-op decorator placeholder – tools are registered via BEDROCK_TOOL_SPECS."""
+    def decorator(fn):
+        return fn
+    return decorator
+
+
+create_sdk_mcp_server = None  # Not used with Bedrock
+ClaudeSDKClient = None
+ClaudeAgentOptions = None
+AssistantMessage = None
+UserMessage = None
+SystemMessage = None
+ResultMessage = None
+TextBlock = None
+ToolUseBlock = None
+ToolResultBlock = None
 
 # Import PDF processing
 try:
@@ -730,8 +724,188 @@ if AGENT_SDK_AVAILABLE:
         tool_get_pending_edits,
         tool_commit_edits,
     ]
+
+    # Registry mapping tool name -> async function (for Bedrock dispatch)
+    TOOL_REGISTRY: dict[str, Any] = {
+        "load_pdf": tool_load_pdf,
+        "list_all_fields": tool_list_all_fields,
+        "search_fields": tool_search_fields,
+        "get_field_details": tool_get_field_details,
+        "set_field": tool_set_field,
+        "get_pending_edits": tool_get_pending_edits,
+        "commit_edits": tool_commit_edits,
+    }
 else:
     FORM_TOOLS = []
+    TOOL_REGISTRY = {}
+
+
+# ============================================================================
+# Bedrock Configuration & Tool Specs
+# ============================================================================
+
+BEDROCK_MODEL_ID = os.environ.get(
+    "BEDROCK_MODEL_ID", "us.anthropic.claude-3-5-sonnet-20241022-v2:0"
+)
+AWS_REGION = os.environ.get("AWS_REGION", "us-east-1")
+
+
+def get_bedrock_client():
+    """Create a Bedrock runtime client using the current AWS credential chain."""
+    return boto3.client("bedrock-runtime", region_name=AWS_REGION)
+
+
+# Tool specs for the Bedrock converse API (toolConfig.tools)
+BEDROCK_TOOL_SPECS = [
+    {
+        "toolSpec": {
+            "name": "load_pdf",
+            "description": "Load a PDF file for form filling and detect its form fields.",
+            "inputSchema": {
+                "json": {
+                    "type": "object",
+                    "properties": {
+                        "pdf_path": {
+                            "type": "string",
+                            "description": "Absolute path to the PDF file",
+                        }
+                    },
+                    "required": ["pdf_path"],
+                }
+            },
+        }
+    },
+    {
+        "toolSpec": {
+            "name": "list_all_fields",
+            "description": "List all form fields detected in the loaded PDF, including their current values.",
+            "inputSchema": {
+                "json": {
+                    "type": "object",
+                    "properties": {},
+                }
+            },
+        }
+    },
+    {
+        "toolSpec": {
+            "name": "search_fields",
+            "description": "Search for form fields whose label or context matches a query string.",
+            "inputSchema": {
+                "json": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Search term to match against field labels",
+                        }
+                    },
+                    "required": ["query"],
+                }
+            },
+        }
+    },
+    {
+        "toolSpec": {
+            "name": "get_field_details",
+            "description": "Get detailed information about a specific form field.",
+            "inputSchema": {
+                "json": {
+                    "type": "object",
+                    "properties": {
+                        "field_id": {
+                            "type": "string",
+                            "description": "The field_id to look up",
+                        }
+                    },
+                    "required": ["field_id"],
+                }
+            },
+        }
+    },
+    {
+        "toolSpec": {
+            "name": "set_field",
+            "description": "Stage a value for a form field (call commit_edits to persist).",
+            "inputSchema": {
+                "json": {
+                    "type": "object",
+                    "properties": {
+                        "field_id": {
+                            "type": "string",
+                            "description": "The field_id to set",
+                        },
+                        "value": {
+                            "type": "string",
+                            "description": "Value to set. Use 'true'/'false' for checkboxes.",
+                        },
+                    },
+                    "required": ["field_id", "value"],
+                }
+            },
+        }
+    },
+    {
+        "toolSpec": {
+            "name": "get_pending_edits",
+            "description": "Review all staged (uncommitted) edits before applying them.",
+            "inputSchema": {
+                "json": {
+                    "type": "object",
+                    "properties": {},
+                }
+            },
+        }
+    },
+    {
+        "toolSpec": {
+            "name": "commit_edits",
+            "description": "Apply all staged edits and save the filled PDF to disk.",
+            "inputSchema": {
+                "json": {
+                    "type": "object",
+                    "properties": {
+                        "output_path": {
+                            "type": "string",
+                            "description": "Path where the filled PDF should be saved (optional)",
+                        }
+                    },
+                }
+            },
+        }
+    },
+]
+
+
+async def _execute_tool(name: str, args: dict) -> str:
+    """
+    Execute a registered tool by name and return its result as a JSON string.
+
+    The tool functions return MCP-style dicts:
+        {"content": [{"type": "text", "text": "<json>"}]}
+    This helper unwraps that format so the text can be fed back to Bedrock.
+    """
+    fn = TOOL_REGISTRY.get(name)
+    if fn is None:
+        return json.dumps({"error": f"Unknown tool: {name}"})
+
+    try:
+        result = await fn(args)
+    except Exception as exc:
+        print(f"[Tool:{name}] Error: {exc}")
+        return json.dumps({"error": str(exc)})
+
+    # Unwrap MCP-style response
+    if isinstance(result, dict) and "content" in result:
+        content_list = result["content"]
+        if content_list and content_list[0].get("type") == "text":
+            return content_list[0]["text"]
+        return json.dumps(result)
+
+    if isinstance(result, str):
+        return result
+
+    return json.dumps(result)
 
 
 # ============================================================================
@@ -808,50 +982,9 @@ CONTINUATION_SYSTEM_PROMPT = """You are a form-filling agent continuing a multi-
 """
 
 
-def _create_agent_options(
-    session: FormFillingSession,
-    output_path: str | None = None,
-    is_continuation: bool = False,
-    resume_session_id: str | None = None,
-) -> "ClaudeAgentOptions":
-    """
-    Create agent options with form-filling tools.
-
-    Args:
-        session: The FormFillingSession for this request
-        output_path: Where to save the filled PDF
-        is_continuation: Whether this is a follow-up message in a conversation
-        resume_session_id: Session ID from previous turn to resume conversation context
-    """
-    # Store output path in session for tools to access
-    session.output_path = output_path
-    session.is_continuation = is_continuation
-
-    # Create in-process MCP server with our tools
-    form_server = create_sdk_mcp_server(
-        name="form-filler",
-        version="1.0.0",
-        tools=FORM_TOOLS
-    )
-
-    # Use different system prompt for continuations
-    system_prompt = CONTINUATION_SYSTEM_PROMPT if is_continuation else SYSTEM_PROMPT
-
-    return ClaudeAgentOptions(
-        system_prompt=system_prompt,
-        mcp_servers={"forms": form_server},
-        allowed_tools=[
-            "mcp__forms__load_pdf",
-            "mcp__forms__list_all_fields",
-            "mcp__forms__search_fields",
-            "mcp__forms__get_field_details",
-            "mcp__forms__set_field",
-            "mcp__forms__get_pending_edits",
-            "mcp__forms__commit_edits",
-        ],
-        # Resume from previous session to maintain conversation context
-        resume=resume_session_id,
-    )
+def _create_agent_options(session, output_path=None, is_continuation=False, resume_session_id=None):
+    """Kept for API compatibility – not used with Bedrock."""
+    return None
 
 
 def _serialize_message(message) -> dict:
@@ -1089,8 +1222,11 @@ def _format_tool_result(data: dict) -> str:
 
 
 # ============================================================================
-# Main Agent Functions
+# Main Agent Functions  (Bedrock boto3 implementation)
 # ============================================================================
+
+_MAX_AGENT_TURNS = 20  # Safety limit on agentic loop iterations
+
 
 async def run_agent_stream(
     pdf_path: str,
@@ -1098,67 +1234,61 @@ async def run_agent_stream(
     output_path: str | None = None,
     is_continuation: bool = False,
     previous_edits: dict[str, Any] | None = None,
-    resume_session_id: str | None = None,
+    resume_session_id: str | None = None,   # kept for API compat, not used with Bedrock
     user_session_id: str | None = None,
     original_pdf_bytes: bytes | None = None,
     context_files: list | None = None,
-    anthropic_api_key: str | None = None,
+    anthropic_api_key: str | None = None,   # kept for API compat, not used with Bedrock
 ):
     """
-    Run the agent and yield messages as they come in (for streaming).
+    Run the form-filling agent via AWS Bedrock and yield streaming events.
 
-    Uses ClaudeSDKClient for custom tool support with session resumption
-    for multi-turn conversations.
+    Authentication uses the standard AWS credential chain (AWS CLI profile,
+    AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY env vars, or IAM role).
 
     Args:
-        pdf_path: Path to the PDF file (should be the filled PDF if is_continuation=True)
-        instructions: User's instructions for this turn
+        pdf_path: Path to the PDF file (use the filled PDF for continuations)
+        instructions: User's natural-language instructions for this turn
         output_path: Where to save the filled PDF
-        is_continuation: Whether this is a continuation of a previous session
-        previous_edits: Dict of field_id -> value from previous turns (for context)
-        resume_session_id: Session ID from previous turn to resume conversation context
-        user_session_id: Unique ID for this user's form-filling session (for concurrent users)
-        original_pdf_bytes: The original (unfilled) PDF bytes for first-turn sessions
-        context_files: List of parsed context files (dicts with filename, content, was_parsed)
-        anthropic_api_key: User-provided Anthropic API key for Claude calls
+        is_continuation: True for follow-up messages in a multi-turn conversation
+        previous_edits: {field_id: value} dict from previous turns (session context)
+        resume_session_id: Unused with Bedrock (kept for signature compatibility)
+        user_session_id: Unique ID for this user's form-filling session
+        original_pdf_bytes: Original (unfilled) PDF bytes – stored on first turn only
+        context_files: Parsed reference documents {filename, content, was_parsed}
+        anthropic_api_key: Unused with Bedrock (kept for signature compatibility)
 
     Yields:
-        dict: Serialized message from the agent, including session_id in complete event
+        dict: Streaming events consumed by the FastAPI SSE endpoint
     """
-    print(f"[Agent Stream] Starting with pdf_path={pdf_path}, is_continuation={is_continuation}, resume_session_id={resume_session_id}, user_session_id={user_session_id}")
-
-    if not AGENT_SDK_AVAILABLE:
-        print(f"[Agent Stream] SDK not available: {AGENT_SDK_ERROR}")
-        yield {"type": "error", "error": f"Claude Agent SDK not available: {AGENT_SDK_ERROR}"}
-        return
+    print(
+        f"[Agent Stream] Starting with pdf_path={pdf_path}, "
+        f"is_continuation={is_continuation}, user_session_id={user_session_id}"
+    )
 
     pdf_path = str(Path(pdf_path).resolve())
     if output_path:
         output_path = str(Path(output_path).resolve())
 
-    # Get or create a session for this user
+    # ── Session setup ──────────────────────────────────────────────────────
     session = _session_manager.get_or_create_session(user_session_id)
-    # Set it as the current session in context for tools to access
     set_current_session(session)
+    session.output_path = output_path
+    session.is_continuation = is_continuation
 
-    # Reset session appropriately
     if is_continuation:
         session.soft_reset()
-        # Restore previous edits for context
         if previous_edits:
             session.applied_edits = dict(previous_edits)
     else:
         session.reset()
-        # Store the original PDF bytes for new sessions
         if original_pdf_bytes:
             session.original_pdf_bytes = original_pdf_bytes
 
-    # Store context files in session (they persist across turns)
     if context_files:
         session.context_files = context_files
 
-    # Build context files section if available - ONLY for first turn
-    # For continuations, context is already in conversation history via session resumption
+    # ── Build context section (first turn only) ────────────────────────────
     context_section = ""
     if not is_continuation:
         all_context_files = session.context_files or []
@@ -1168,156 +1298,213 @@ async def run_agent_stream(
                 filename = cf.get("filename", "unknown") if isinstance(cf, dict) else getattr(cf, "filename", "unknown")
                 content = cf.get("content", "") if isinstance(cf, dict) else getattr(cf, "content", "")
                 context_parts.append(f"### {filename}\n{content}")
-            context_section = f"""
-## Reference Documents
-The user has provided the following documents as context for filling out the form. Use information from these documents to fill the form fields accurately.
+            context_section = (
+                "\n## Reference Documents\n"
+                "The user has provided the following documents as context for filling out the "
+                "form. Use information from these documents to fill the form fields accurately.\n\n"
+                + "\n".join(context_parts)
+                + "\n\n---\n"
+            )
 
-{chr(10).join(context_parts)}
-
----
-"""
-
-    # Build prompt based on whether this is a continuation
+    # ── Build initial user prompt ─────────────────────────────────────────
     if is_continuation:
-        # Show what's already been filled
         edits_summary = ""
         if previous_edits:
             edits_list = [f"  - {k}: {v}" for k, v in list(previous_edits.items())[:10]]
             if len(previous_edits) > 10:
                 edits_list.append(f"  ... and {len(previous_edits) - 10} more fields")
             edits_summary = "\n".join(edits_list)
-
-        prompt = f"""This is a CONTINUATION of a form-filling session.
-
-PDF Path (already filled): {pdf_path}
-Output Path: {output_path or pdf_path}
-
-Previous fields that were filled:
-{edits_summary if edits_summary else "(see current values in list_all_fields)"}
-
-User's NEW request: {instructions}
-
-IMPORTANT: The PDF already contains values from the previous turn.
-Load it, check what's already filled, then ONLY change the specific fields the user is asking about.
-Do NOT re-fill fields unless the user specifically asks to change them."""
-
+        prompt = (
+            f"This is a CONTINUATION of a form-filling session.\n\n"
+            f"PDF Path (already filled): {pdf_path}\n"
+            f"Output Path: {output_path or pdf_path}\n\n"
+            f"Previous fields that were filled:\n"
+            f"{edits_summary if edits_summary else '(see current values in list_all_fields)'}\n\n"
+            f"User's NEW request: {instructions}\n\n"
+            f"IMPORTANT: The PDF already contains values from the previous turn.\n"
+            f"Load it, check what's already filled, then ONLY change the specific fields "
+            f"the user is asking about. Do NOT re-fill fields unless explicitly asked."
+        )
     else:
-        prompt = f"""Please fill out this PDF form:
-{context_section}
-PDF Path: {pdf_path}
-Output Path: {output_path or pdf_path.replace('.pdf', '_filled.pdf')}
+        prompt = (
+            f"Please fill out this PDF form:\n"
+            f"{context_section}\n"
+            f"PDF Path: {pdf_path}\n"
+            f"Output Path: {output_path or pdf_path.replace('.pdf', '_filled.pdf')}\n\n"
+            f"Instructions: {instructions}\n\n"
+            f"Start by loading the PDF, then list the fields, fill them according to the "
+            f"instructions, and commit the edits."
+        )
 
-Instructions: {instructions}
+    print(f"[Prompt Size] {len(prompt)} chars (~{len(prompt)//4} tokens)")
 
-Start by loading the PDF, then list the fields, fill them according to the instructions, and commit the edits."""
+    # ── Bedrock agentic loop ──────────────────────────────────────────────
+    yield {"type": "status", "message": "Connecting to AWS Bedrock..."}
 
-    # Log prompt size breakdown for debugging token usage
-    context_chars = len(context_section)
-    prompt_chars = len(prompt)
-    estimated_context_tokens = context_chars // 4  # rough estimate
-    estimated_prompt_tokens = prompt_chars // 4
-    print(f"[Prompt Size] Context section: {context_chars} chars (~{estimated_context_tokens} tokens)")
-    print(f"[Prompt Size] Full prompt: {prompt_chars} chars (~{estimated_prompt_tokens} tokens)")
+    system_prompt = CONTINUATION_SYSTEM_PROMPT if is_continuation else SYSTEM_PROMPT
+    messages: list[dict] = [{"role": "user", "content": [{"text": prompt}]}]
+    bedrock = get_bedrock_client()
 
-    print(f"[Agent Stream] Creating ClaudeSDKClient...")
-    yield {"type": "status", "message": "Connecting to Claude Agent SDK..."}
-
-    options = _create_agent_options(session, output_path, is_continuation, resume_session_id)
-    message_count = 0
     result_text = ""
-    agent_session_id = None  # Will be extracted from ResultMessage
-
-    # Token usage tracking
     total_input_tokens = 0
     total_output_tokens = 0
-    turn_input_tokens = 0
-    turn_output_tokens = 0
-
-    # Set API key in environment if provided (for Claude SDK to use)
-    import os as os_module
-    original_api_key = os_module.environ.get("ANTHROPIC_API_KEY")
-    if anthropic_api_key:
-        os_module.environ["ANTHROPIC_API_KEY"] = anthropic_api_key
-        print(f"[Agent Stream] Using user-provided Anthropic API key")
+    message_count = 0
 
     try:
-        async with ClaudeSDKClient(options=options) as client:
-            print(f"[Agent Stream] Connected, sending query...")
-            yield {"type": "status", "message": "Agent connected, processing..."}
+        for turn in range(_MAX_AGENT_TURNS):
+            yield {"type": "status", "message": f"Thinking… (step {turn + 1})"}
 
-            await client.query(prompt)
+            # ── Call Bedrock converse_stream in a thread ─────────────────
+            def _call_bedrock(msgs=messages):
+                return bedrock.converse_stream(
+                    modelId=BEDROCK_MODEL_ID,
+                    system=[{"text": system_prompt}],
+                    messages=msgs,
+                    toolConfig={
+                        "tools": BEDROCK_TOOL_SPECS,
+                        "toolChoice": {"auto": {}},
+                    },
+                    inferenceConfig={"maxTokens": 4096},
+                )
 
-            async for message in client.receive_response():
-                message_count += 1
-                msg_type = type(message).__name__
+            response = await asyncio.to_thread(_call_bedrock)
 
-                # Log detailed message content
-                if isinstance(message, AssistantMessage):
-                    for block in message.content:
-                        if isinstance(block, TextBlock):
-                            result_text = block.text
-                            # Show first 200 chars of text
-                            preview = result_text[:200].replace('\n', ' ')
-                            print(f"[Agent Stream] #{message_count} {msg_type}: {preview}...")
-                        else:
-                            # Could be ToolUseBlock or other types
-                            block_type = type(block).__name__
-                            print(f"[Agent Stream] #{message_count} {msg_type}/{block_type}: {str(block)[:150]}")
-                elif ResultMessage and isinstance(message, ResultMessage):
-                    # Extract session_id from ResultMessage for multi-turn support
-                    agent_session_id = getattr(message, 'session_id', None)
-                    print(f"[Agent Stream] #{message_count} {msg_type}: session_id={agent_session_id}")
-                else:
-                    # For other message types, show what we can
-                    content_preview = ""
-                    if hasattr(message, 'content'):
-                        content_preview = str(message.content)[:150]
-                    elif hasattr(message, 'text'):
-                        content_preview = str(message.text)[:150]
-                    print(f"[Agent Stream] #{message_count} {msg_type}: {content_preview}")
+            # ── Collect raw stream events in a thread ────────────────────
+            raw_events: list[dict] = []
 
-                # Extract and log token usage if available (only on ResultMessage)
-                if hasattr(message, 'usage') and isinstance(message.usage, dict):
-                    usage = message.usage
-                    msg_input = usage.get('input_tokens', 0)
-                    msg_output = usage.get('output_tokens', 0)
-                    cache_read = usage.get('cache_read_input_tokens', 0)
-                    cache_creation = usage.get('cache_creation_input_tokens', 0)
-                    total_input = msg_input + cache_read + cache_creation
+            def _collect(stream=response.get("stream")):
+                for ev in stream:
+                    raw_events.append(ev)
 
-                    turn_input_tokens = total_input
-                    turn_output_tokens = msg_output
-                    total_input_tokens = total_input
-                    total_output_tokens = msg_output
+            await asyncio.to_thread(_collect)
 
-                    print(f"[Token Usage] input={msg_input}, cache_read={cache_read}, cache_creation={cache_creation}, output={msg_output}")
-                    print(f"[Token Usage] Total input (incl. cache): {total_input}")
+            # ── Parse events ─────────────────────────────────────────────
+            current_text = ""
+            tool_uses: list[dict] = []   # [{toolUseId, name, input_str, input}]
+            active_block_type: str | None = None
+            stop_reason: str | None = None
+            usage: dict = {}
 
-                yield _serialize_message(message)
+            for ev in raw_events:
+                if "contentBlockStart" in ev:
+                    start = ev["contentBlockStart"]["start"]
+                    if "toolUse" in start:
+                        active_block_type = "toolUse"
+                        tool_uses.append({
+                            "toolUseId": start["toolUse"]["toolUseId"],
+                            "name": start["toolUse"]["name"],
+                            "input_str": "",
+                            "input": {},
+                        })
+                    else:
+                        active_block_type = "text"
 
-    except Exception as e:
-        print(f"[Agent Stream] Error: {e}")
+                elif "contentBlockDelta" in ev:
+                    delta = ev["contentBlockDelta"]["delta"]
+                    if "text" in delta:
+                        current_text += delta["text"]
+                    elif "toolUse" in delta and tool_uses:
+                        tool_uses[-1]["input_str"] += delta["toolUse"].get("input", "")
+
+                elif "contentBlockStop" in ev:
+                    if active_block_type == "toolUse" and tool_uses:
+                        raw_input = tool_uses[-1]["input_str"]
+                        if raw_input:
+                            try:
+                                tool_uses[-1]["input"] = json.loads(raw_input)
+                            except json.JSONDecodeError:
+                                tool_uses[-1]["input"] = {}
+                    active_block_type = None
+
+                elif "messageStop" in ev:
+                    stop_reason = ev["messageStop"]["stopReason"]
+
+                elif "metadata" in ev:
+                    usage = ev["metadata"].get("usage", {})
+
+            # ── Update token counters ────────────────────────────────────
+            turn_in = usage.get("inputTokens", 0)
+            turn_out = usage.get("outputTokens", 0)
+            total_input_tokens += turn_in
+            total_output_tokens += turn_out
+            message_count += 1
+            print(
+                f"[Token Usage] turn {turn + 1}: input={turn_in}, output={turn_out} "
+                f"(stop_reason={stop_reason})"
+            )
+
+            # ── Append assistant message to conversation history ──────────
+            assistant_content: list[dict] = []
+            if current_text:
+                assistant_content.append({"text": current_text})
+                result_text = current_text
+            for tu in tool_uses:
+                assistant_content.append({
+                    "toolUse": {
+                        "toolUseId": tu["toolUseId"],
+                        "name": tu["name"],
+                        "input": tu.get("input", {}),
+                    }
+                })
+            messages.append({"role": "assistant", "content": assistant_content})
+
+            # ── Yield events to the SSE caller ────────────────────────────
+            if current_text:
+                preview = current_text[:200].replace("\n", " ")
+                print(f"[Agent] Assistant text: {preview}…")
+                yield {"type": "assistant", "text": current_text}
+
+            if tool_uses:
+                tool_calls_data = []
+                friendly: list[str] = []
+                for tu in tool_uses:
+                    desc = _get_friendly_tool_description(tu["name"], tu.get("input", {}))
+                    tool_calls_data.append({
+                        "name": tu["name"],
+                        "input": tu.get("input", {}),
+                        "friendly": desc,
+                    })
+                    if desc:
+                        friendly.append(desc)
+                    print(f"[Agent] Tool call: {tu['name']}({tu.get('input', {})})")
+                yield {"type": "tool_use", "tool_calls": tool_calls_data, "friendly": friendly}
+
+            # ── Stop if done ──────────────────────────────────────────────
+            if stop_reason != "tool_use":
+                break
+
+            # ── Execute tools and append results ──────────────────────────
+            tool_results_content: list[dict] = []
+            for tu in tool_uses:
+                result_str = await _execute_tool(tu["name"], tu.get("input", {}))
+                print(f"[Agent] Tool result ({tu['name']}): {result_str[:200]}")
+                tool_results_content.append({
+                    "toolResult": {
+                        "toolUseId": tu["toolUseId"],
+                        "content": [{"text": result_str}],
+                    }
+                })
+            messages.append({"role": "user", "content": tool_results_content})
+
+        else:
+            print(f"[Agent Stream] Reached max turns ({_MAX_AGENT_TURNS})")
+
+    except Exception as exc:
+        print(f"[Agent Stream] Error: {exc}")
         import traceback
         traceback.print_exc()
-        yield {"type": "error", "error": f"Agent error: {str(e)}"}
-    finally:
-        # Restore original API key
-        if anthropic_api_key:
-            if original_api_key:
-                os_module.environ["ANTHROPIC_API_KEY"] = original_api_key
-            elif "ANTHROPIC_API_KEY" in os_module.environ:
-                del os_module.environ["ANTHROPIC_API_KEY"]
+        yield {"type": "error", "error": f"Agent error: {str(exc)}"}
+        return
 
-    # Log token usage summary
-    turn_type = "CONTINUATION" if is_continuation else "NEW SESSION"
-    print(f"[Token Usage Summary] {turn_type} complete:")
-    print(f"  Total input tokens (incl. cache): {total_input_tokens}")
-    print(f"  Output tokens: {total_output_tokens}")
-
-    # Save session state to database for persistence across server restarts
+    # ── Persist session ───────────────────────────────────────────────────
     _session_manager.save_session(session)
 
-    # Yield final summary with applied edits and session_id for multi-turn tracking
+    turn_type = "CONTINUATION" if is_continuation else "NEW SESSION"
+    print(
+        f"[Token Usage Summary] {turn_type} complete: "
+        f"total_input={total_input_tokens}, total_output={total_output_tokens}"
+    )
+
     yield {
         "type": "complete",
         "success": True,
@@ -1325,11 +1512,11 @@ Start by loading the PDF, then list the fields, fill them according to the instr
         "message_count": message_count,
         "applied_count": len(session.applied_edits),
         "applied_edits": dict(session.applied_edits),
-        "session_id": agent_session_id,  # Return session_id for frontend to use in next turn
-        "user_session_id": session.session_id,  # Return the user session ID for concurrent user tracking
+        "session_id": None,          # No SDK session ID with Bedrock
+        "user_session_id": session.session_id,
         "token_usage": {
-            "turn_input_tokens": turn_input_tokens,
-            "turn_output_tokens": turn_output_tokens,
+            "turn_input_tokens": total_input_tokens,
+            "turn_output_tokens": total_output_tokens,
             "total_input_tokens": total_input_tokens,
             "total_output_tokens": total_output_tokens,
         },
@@ -1343,104 +1530,28 @@ async def run_agent(
     is_continuation: bool = False,
     previous_edits: dict[str, Any] | None = None,
     user_session_id: str | None = None,
-    anthropic_api_key: str | None = None,
+    anthropic_api_key: str | None = None,  # kept for API compat
 ) -> dict:
     """
-    Run the form-filling agent using ClaudeSDKClient.
+    Convenience wrapper: run the agent and return the final summary dict.
 
-    Args:
-        pdf_path: Path to the PDF file to fill
-        instructions: Natural language instructions for filling the form
-        output_path: Optional path for the filled PDF
-        is_continuation: Whether this is a continuation of a previous session
-        previous_edits: Dict of field_id -> value from previous turns
-        user_session_id: Unique ID for this user's form-filling session (for concurrent users)
-        anthropic_api_key: User-provided Anthropic API key for Claude calls
-
-    Returns:
-        Summary of the agent execution
+    Delegates to run_agent_stream and collects the 'complete' event.
     """
-    if not AGENT_SDK_AVAILABLE:
-        raise ValueError(f"Claude Agent SDK not available: {AGENT_SDK_ERROR}")
-
-    pdf_path = str(Path(pdf_path).resolve())
-    if output_path:
-        output_path = str(Path(output_path).resolve())
-
-    # Get or create a session for this user
-    session = _session_manager.get_or_create_session(user_session_id)
-    # Set it as the current session in context for tools to access
-    set_current_session(session)
-
-    # Reset session appropriately
-    if is_continuation:
-        session.soft_reset()
-        if previous_edits:
-            session.applied_edits = dict(previous_edits)
-    else:
-        session.reset()
-
-    if is_continuation:
-        prompt = f"""This is a CONTINUATION of a form-filling session.
-
-PDF Path (already filled): {pdf_path}
-Output Path: {output_path or pdf_path}
-
-User's NEW request: {instructions}
-
-Load the PDF, check current values, then ONLY change the fields the user asks about."""
-    else:
-        prompt = f"""Please fill out this PDF form:
-
-PDF Path: {pdf_path}
-Output Path: {output_path or pdf_path.replace('.pdf', '_filled.pdf')}
-
-Instructions: {instructions}
-
-Start by loading the PDF, then list the fields, fill them according to the instructions, and commit the edits."""
-
-    options = _create_agent_options(session, output_path, is_continuation)
-    messages = []
-    result_text = ""
-
-    # Set API key in environment if provided (for Claude SDK to use)
-    import os as os_module
-    original_api_key = os_module.environ.get("ANTHROPIC_API_KEY")
-    if anthropic_api_key:
-        os_module.environ["ANTHROPIC_API_KEY"] = anthropic_api_key
-        print(f"[Agent] Using user-provided Anthropic API key")
-
-    try:
-        async with ClaudeSDKClient(options=options) as client:
-            await client.query(prompt)
-
-            async for message in client.receive_response():
-                messages.append(message)
-
-                if isinstance(message, AssistantMessage):
-                    for block in message.content:
-                        if isinstance(block, TextBlock):
-                            result_text = block.text
-                            print(f"  Agent: {result_text[:100]}...")
-    finally:
-        # Restore original API key
-        if anthropic_api_key:
-            if original_api_key:
-                os_module.environ["ANTHROPIC_API_KEY"] = original_api_key
-            elif "ANTHROPIC_API_KEY" in os_module.environ:
-                del os_module.environ["ANTHROPIC_API_KEY"]
-
-    # Save session state to database for persistence across server restarts
-    _session_manager.save_session(session)
-
-    return {
-        "success": True,
-        "result": result_text,
-        "message_count": len(messages),
-        "applied_count": len(session.applied_edits),
-        "applied_edits": dict(session.applied_edits),
-        "user_session_id": session.session_id,
-    }
+    result: dict = {}
+    async for event in run_agent_stream(
+        pdf_path=pdf_path,
+        instructions=instructions,
+        output_path=output_path,
+        is_continuation=is_continuation,
+        previous_edits=previous_edits,
+        user_session_id=user_session_id,
+        anthropic_api_key=anthropic_api_key,
+    ):
+        if event.get("type") == "complete":
+            result = event
+        elif event.get("type") == "error":
+            raise RuntimeError(event.get("error", "Agent error"))
+    return result
 
 
 # ============================================================================
@@ -1448,28 +1559,25 @@ Start by loading the PDF, then list the fields, fill them according to the instr
 # ============================================================================
 
 if __name__ == "__main__":
-    print("Claude Agent SDK - Form Filling Agent")
+    print("Bedrock Form-Filling Agent")
     print("=" * 50)
-
-    if not AGENT_SDK_AVAILABLE:
-        print(f"ERROR: {AGENT_SDK_ERROR}")
-        sys.exit(1)
 
     if len(sys.argv) < 3:
         print("Usage: python agent.py <pdf_path> <instructions>")
         print('\nExample: python agent.py form.pdf "name: John Doe, email: john@example.com"')
         sys.exit(1)
 
-    pdf_path = sys.argv[1]
-    instructions = sys.argv[2]
+    pdf_path_arg = sys.argv[1]
+    instructions_arg = sys.argv[2]
 
-    print(f"PDF: {pdf_path}")
-    print(f"Instructions: {instructions}")
+    print(f"PDF: {pdf_path_arg}")
+    print(f"Instructions: {instructions_arg}")
+    print(f"Model: {BEDROCK_MODEL_ID}")
     print("=" * 50)
 
-    result = asyncio.run(run_agent(pdf_path, instructions))
+    result_dict = asyncio.run(run_agent(pdf_path_arg, instructions_arg))
 
     print("\n" + "=" * 50)
     print("Result:")
-    print(result.get("result", "No result"))
-    print(f"Fields applied: {result.get('applied_count', 0)}")
+    print(result_dict.get("result", "No result"))
+    print(f"Fields applied: {result_dict.get('applied_count', 0)}")

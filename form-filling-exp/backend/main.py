@@ -15,10 +15,15 @@ Note: The agent mode endpoints are recommended for production use. They provide
 better accuracy, error recovery, and support for multi-turn conversations.
 The single-shot /fill endpoint is maintained for backwards compatibility.
 """
+from __future__ import annotations
+
 
 import json
 import os
 from pathlib import Path
+
+from dotenv import load_dotenv
+load_dotenv(Path(__file__).parent.parent / ".env")  # loads form-filling-exp/.env
 from typing import Literal, Optional
 
 from fastapi import FastAPI, File, Form, UploadFile, HTTPException
@@ -217,7 +222,7 @@ async def fill_pdf(
     except ValueError as e:
         raise HTTPException(
             500,
-            f"LLM error: {str(e)}. Make sure ANTHROPIC_API_KEY is set."
+            f"LLM error: {str(e)}. Make sure AWS credentials are configured (AWS CLI or env vars)."
         )
     except Exception as e:
         raise HTTPException(500, f"Failed to process instructions: {str(e)}")
@@ -466,7 +471,6 @@ async def fill_pdf_agent_stream(
     previous_edits: Optional[str] = Form(None),  # JSON string of field_id -> value
     resume_session_id: Optional[str] = Form(None),  # Session ID from previous turn
     user_session_id: Optional[str] = Form(None),  # Unique ID for this user's form-filling session
-    anthropic_api_key: Optional[str] = Form(None),  # User's Anthropic API key
 ):
     """
     Fill a PDF form using agent mode with real-time streaming.
@@ -480,7 +484,9 @@ async def fill_pdf_agent_stream(
         previous_edits: JSON string of {field_id: value} from previous turns
         resume_session_id: Session ID from previous turn to resume conversation context
         user_session_id: Unique ID for this user's form-filling session (for concurrent users)
-        anthropic_api_key: User's Anthropic API key for Claude calls
+
+    Authentication to Claude via Bedrock uses the standard AWS credential chain
+    (AWS CLI profile, AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY env vars, or IAM role).
 
     Event types:
     - init: Session initialized with field count
@@ -500,15 +506,8 @@ async def fill_pdf_agent_stream(
             media_type="text/event-stream"
         )
     
-    # Check SDK availability early
-    if not AGENT_SDK_AVAILABLE:
-        async def sdk_error_stream():
-            yield f"data: {json.dumps({'type': 'error', 'error': f'Claude Agent SDK not available: {AGENT_SDK_ERROR}. Install with: pip install claude-agent-sdk'})}\n\n"
-        return StreamingResponse(
-            sdk_error_stream(),
-            media_type="text/event-stream"
-        )
-    
+    # Agent is always available with Bedrock backend
+
     pdf_bytes = await file.read()
     
     # Parse previous_edits JSON if provided
@@ -539,7 +538,7 @@ async def fill_pdf_agent_stream(
 
             yield f"data: {json.dumps({'type': 'status', 'message': f'PDF saved, starting Claude Agent SDK...'})}\n\n"
 
-            # Stream messages from Claude Agent SDK with continuation params
+            # Stream messages from Bedrock agent with continuation params
             # Pass original PDF bytes only for new sessions (not continuations)
             message_count = 0
             async for message in run_agent_stream(
@@ -551,7 +550,7 @@ async def fill_pdf_agent_stream(
                 resume_session_id=resume_session_id,
                 user_session_id=user_session_id,
                 original_pdf_bytes=pdf_bytes if not is_continuation else None,
-                anthropic_api_key=anthropic_api_key,
+                anthropic_api_key=None,
             ):
                 message_count += 1
                 # Convert message to JSON and send as SSE
@@ -625,12 +624,20 @@ async def health_check():
 # Context File Parsing
 # ============================================================================
 
+@app.get("/config")
+async def get_config():
+    """Return server-side configuration flags for the frontend."""
+    return {
+        "llama_cloud_key_configured": bool(os.environ.get("LLAMA_CLOUD_API_KEY", "").strip()),
+    }
+
+
 @app.post("/parse-files")
 async def parse_context_files(
     files: list[UploadFile] = File(...),
     parse_mode: str = Form("cost_effective"),
     user_session_id: Optional[str] = Form(None),
-    api_key: str = Form(...),
+    api_key: Optional[str] = Form(None),
 ):
     """
     Parse uploaded context files using LlamaParse (for complex files) or direct read (for simple text).
@@ -646,13 +653,13 @@ async def parse_context_files(
     Returns:
         SSE stream with progress updates and final results
     """
-    # Validate API key
-    if not api_key or not api_key.strip():
-        raise HTTPException(status_code=400, detail="API key is required")
-
-    api_key = api_key.strip()
-    if not api_key.startswith("llx-"):
+    # Resolve API key: prefer frontend-supplied key, fall back to env var
+    resolved_key = (api_key or "").strip() or os.environ.get("LLAMA_CLOUD_API_KEY", "").strip()
+    if not resolved_key:
+        raise HTTPException(status_code=400, detail="API key is required. Set LLAMA_CLOUD_API_KEY in .env or provide it in the UI.")
+    if not resolved_key.startswith("llx-"):
         raise HTTPException(status_code=400, detail="Invalid API key format")
+    api_key = resolved_key
 
     # Validate file count
     if len(files) > 10:
@@ -837,68 +844,14 @@ async def validate_api_key(api_key: str = Form(...)):
 
 
 @app.post("/validate-anthropic-key")
-async def validate_anthropic_key(api_key: str = Form(...)):
+async def validate_anthropic_key(api_key: str = Form(None)):
     """
-    Validate an Anthropic API key by making a test request.
+    DEPRECATED – not needed with Bedrock (uses AWS credential chain).
 
-    This endpoint is used to gate access to the application.
-    Users must provide a valid Anthropic API key before using the app.
+    Returns success immediately; kept for frontend backwards compatibility.
     """
-    if not api_key or not api_key.strip():
-        raise HTTPException(status_code=400, detail="API key is required")
+    return {"valid": True, "message": "Bedrock mode: AWS credentials are used instead of an Anthropic API key."}
 
-    api_key = api_key.strip()
-
-    # Validate key format (Anthropic keys start with "sk-ant-")
-    if not api_key.startswith("sk-ant-"):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid API key format. Anthropic API keys start with 'sk-ant-'"
-        )
-
-    # Test the key by making a request to Anthropic API
-    try:
-        import httpx
-
-        # Use the Anthropic API models endpoint to validate the key
-        async with httpx.AsyncClient() as client:
-            response = await client.get(
-                "https://api.anthropic.com/v1/models",
-                headers={
-                    "x-api-key": api_key,
-                    "anthropic-version": "2023-06-01",
-                },
-                timeout=10.0,
-            )
-
-            if response.status_code == 401:
-                raise HTTPException(
-                    status_code=401,
-                    detail="Invalid API key. Please check your Anthropic API key."
-                )
-            elif response.status_code == 403:
-                raise HTTPException(
-                    status_code=403,
-                    detail="API key does not have permission. Please check your Anthropic account."
-                )
-            elif response.status_code >= 400:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Failed to validate API key: {response.text}"
-                )
-
-            return {"valid": True, "message": "API key is valid"}
-
-    except httpx.TimeoutException:
-        raise HTTPException(
-            status_code=504,
-            detail="Timeout while validating API key. Please try again."
-        )
-    except httpx.RequestError as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to connect to Anthropic: {str(e)}"
-        )
 
 
 # ============================================================================

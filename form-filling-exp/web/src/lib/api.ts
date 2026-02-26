@@ -65,13 +65,12 @@ export interface StreamAgentFillOptions {
   previousEdits?: Record<string, unknown> | null;
   resumeSessionId?: string | null;  // Agent session ID to resume conversation context
   userSessionId?: string | null;  // User's form-filling session ID (for concurrent user support)
-  anthropicApiKey?: string | null;  // User's Anthropic API key for Claude calls
 }
 
 export async function* streamAgentFill(
   options: StreamAgentFillOptions
 ): AsyncGenerator<StreamEvent> {
-  const { file, instructions, filledPdfBytes, isContinuation, previousEdits, resumeSessionId, userSessionId, anthropicApiKey } = options;
+  const { file, instructions, filledPdfBytes, isContinuation, previousEdits, resumeSessionId, userSessionId } = options;
 
   const formData = new FormData();
 
@@ -96,10 +95,6 @@ export async function* streamAgentFill(
 
   if (userSessionId) {
     formData.append('user_session_id', userSessionId);
-  }
-
-  if (anthropicApiKey) {
-    formData.append('anthropic_api_key', anthropicApiKey);
   }
 
   const response = await fetch(`${API_BASE}/fill-agent-stream`, {
@@ -258,7 +253,7 @@ export interface ParseFilesProgress {
 export async function* streamParseFiles(
   files: File[],
   parseMode: 'cost_effective' | 'agentic_plus',
-  apiKey: string,
+  apiKey: string | null | undefined,
   userSessionId?: string | null
 ): AsyncGenerator<ParseFilesProgress> {
   const formData = new FormData();
@@ -267,7 +262,7 @@ export async function* streamParseFiles(
     formData.append('files', file);
   }
   formData.append('parse_mode', parseMode);
-  formData.append('api_key', apiKey);
+  if (apiKey) formData.append('api_key', apiKey);  // omit if empty — backend uses env var
 
   if (userSessionId) {
     formData.append('user_session_id', userSessionId);
@@ -314,6 +309,14 @@ export async function* streamParseFiles(
       }
     }
   }
+}
+
+export async function getConfig(): Promise<{
+  llama_cloud_key_configured: boolean;
+}> {
+  const response = await fetch(`${API_BASE}/config`);
+  if (!response.ok) throw new Error('Failed to get config');
+  return response.json();
 }
 
 export async function getParseStatus(): Promise<{

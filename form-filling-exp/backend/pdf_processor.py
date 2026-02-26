@@ -7,13 +7,15 @@ This module handles:
 
 Edit this file to customize PDF processing behavior.
 """
+from __future__ import annotations
+
 
 from dataclasses import dataclass, asdict
 from enum import Enum
 import fitz  # PyMuPDF
 import json
 import os
-from anthropic import Anthropic
+from anthropic import AnthropicBedrock
 
 
 class FieldType(Enum):
@@ -244,7 +246,9 @@ def _generate_friendly_labels(fields: list[DetectedField]) -> list[DetectedField
     concise, descriptive labels for display.
     """
     try:
-        client = Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY"))
+        client = AnthropicBedrock(
+            aws_region=os.environ.get("AWS_REGION", "us-east-1")
+        )
 
         # Prepare field summaries for the LLM
         field_summaries = []
@@ -273,7 +277,7 @@ Respond with a JSON object where keys are field indices (as strings) and values 
 Example: {{"0": "Full Name", "1": "Business Name"}}"""
 
         response = client.messages.create(
-            model="claude-sonnet-4-5",
+            model=os.environ.get("BEDROCK_MODEL_ID", "us.anthropic.claude-3-5-sonnet-20241022-v2:0"),
             max_tokens=4096,
             messages=[{"role": "user", "content": prompt}]
         )

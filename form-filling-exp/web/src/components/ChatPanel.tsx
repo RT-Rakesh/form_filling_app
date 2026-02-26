@@ -115,13 +115,7 @@ export default function ChatPanel({
           </>
         )}
 
-        {/* Status indicator */}
-        {isProcessing && statusMessage && (
-          <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-accent/10 text-accent text-sm animate-fadeIn">
-            <div className="w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" />
-            {statusMessage}
-          </div>
-        )}
+        {/* Status indicator — removed: agent log steps in the chat bubble already show live progress */}
       </div>
 
       {/* Context Files Upload */}

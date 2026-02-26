@@ -20,9 +20,8 @@ import ApiKeyGate, { clearStoredApiKeys } from '@/components/ApiKeyGate';
 const generateId = () => Math.random().toString(36).substring(2, 11);
 
 export default function Home() {
-  // API keys (required to use the app)
+  // API keys (LlamaCloud is optional; Anthropic key not needed with Bedrock)
   const [llamaApiKey, setLlamaApiKey] = useState<string | null>(null);
-  const [anthropicApiKey, setAnthropicApiKey] = useState<string | null>(null);
 
   const [sessionId, setSessionId] = useState<string>('');
   const [file, setFile] = useState<File | null>(null);
@@ -273,6 +272,7 @@ export default function Home() {
       const isContinuation = Boolean(agentSessionId && filledPdfBytes);
 
       let finalContent = '';
+      let lastAssistantText = ''; // Claude's actual response text
       let appliedCount = 0;
       let newAppliedEdits: Record<string, unknown> | null = null;
       let newAgentSessionId: string | null = null;
@@ -288,7 +288,6 @@ export default function Home() {
           previousEdits: appliedEdits,
           resumeSessionId: agentSessionId,
           userSessionId: userSessionId,
-          anthropicApiKey: anthropicApiKey,
         })) {
           const logEntry = createLogEntry(event);
 
@@ -312,6 +311,11 @@ export default function Home() {
             })
           );
 
+          // Capture Claude's last spoken text so we can show it in the chat bubble
+          if (event.type === 'assistant' && event.text) {
+            lastAssistantText = event.text;
+          }
+
           // Handle special events
           if (event.type === 'complete') {
             appliedCount = event.applied_count || 0;
@@ -328,7 +332,10 @@ export default function Home() {
               newUserSessionId = event.user_session_id;
             }
             const totalEdits = newAppliedEdits ? Object.keys(newAppliedEdits).length : appliedCount;
-            if (isContinuation) {
+            // Prefer Claude's actual response text; fall back to a generic summary
+            if (lastAssistantText) {
+              finalContent = lastAssistantText;
+            } else if (isContinuation) {
               finalContent = `Updated ${appliedCount} fields. Total: ${totalEdits} fields filled.`;
             } else {
               finalContent = `Successfully filled ${appliedCount} form fields.`;
@@ -422,13 +429,12 @@ export default function Home() {
         setStatusMessage('');
       }
     },
-    [file, filledPdfBytes, appliedEdits, agentSessionId, userSessionId, sessionId, fields, messages, anthropicApiKey]
+    [file, filledPdfBytes, appliedEdits, agentSessionId, userSessionId, sessionId, fields, messages]
   );
 
-  // Handler for when both API keys are validated
-  const handleApiKeysValidated = useCallback((llama: string, anthropic: string) => {
-    setLlamaApiKey(llama);
-    setAnthropicApiKey(anthropic);
+  // Handler for when API keys are validated / skipped
+  const handleApiKeysValidated = useCallback((llama: string, _anthropic: string) => {
+    setLlamaApiKey(llama || null);
   }, []);
 
   return (
@@ -465,7 +471,6 @@ export default function Home() {
             onClick={() => {
               clearStoredApiKeys();
               setLlamaApiKey(null);
-              setAnthropicApiKey(null);
               window.location.reload();
             }}
             className="text-xs text-foreground-muted hover:text-error transition-colors"
@@ -536,6 +541,19 @@ function createLogEntry(event: StreamEvent): AgentLogEntry | null {
         content: event.message || 'Processing...',
       };
 
+    case 'assistant':
+      if (event.text) {
+        const preview = event.text.slice(0, 120) + (event.text.length > 120 ? '…' : '');
+        return {
+          id,
+          type: 'thinking',
+          timestamp,
+          content: preview,
+          details: event.text.length > 120 ? event.text : undefined,
+        };
+      }
+      return null;
+
     case 'tool_use':
       if (event.friendly && event.friendly.length > 0) {
         // Clean up markdown formatting
@@ -547,14 +565,16 @@ function createLogEntry(event: StreamEvent): AgentLogEntry | null {
             type: 'tool_call',
             timestamp,
             content: `Filling ${event.friendly.length} fields`,
-            details: cleanedActions.join(', '),
+            details: cleanedActions.join('\n'),
           };
         } else {
+          const full = cleanedActions[0];
           return {
             id,
             type: 'tool_call',
             timestamp,
-            content: cleanedActions[0],
+            content: full.slice(0, 120) + (full.length > 120 ? '…' : ''),
+            details: full.length > 120 ? full : undefined,
           };
         }
       }
@@ -568,18 +588,6 @@ function createLogEntry(event: StreamEvent): AgentLogEntry | null {
           type: 'tool_result',
           timestamp,
           content: event.friendly.join(', '),
-        };
-      }
-      return null;
-
-    case 'assistant':
-      if (event.text) {
-        return {
-          id,
-          type: 'thinking',
-          timestamp,
-          content: 'Agent thinking...',
-          details: event.text.slice(0, 100) + (event.text.length > 100 ? '...' : ''),
         };
       }
       return null;
