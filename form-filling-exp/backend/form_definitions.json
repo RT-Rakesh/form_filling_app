@@ -1,0 +1,216 @@
+{
+  "_schema_version": "2.0",
+  "_schema_notes": [
+    "Field values are objects with: label ({en, fr}), question (str), type (text|date|currency|percent|phone|checkbox), required (bool), and optionally format (str), auto (bool).",
+    "Fields with auto: true are auto-filled (e.g., checkboxes set to true when their parent option is selected) and are not presented to the user.",
+    "Sections have: instruction (str), optional (bool), and optionally condition (str), select_one (bool), and options ({option_key: {label, fields}}).",
+    "Forms have a meta block with: version (str), effective_year (int), source_url (str)."
+  ],
+  "notice_of_rent_increase_and_modification_of_another_condition_of_the_lease": {
+    "title": {
+      "en": "Notice of rent increase and modification of another condition of the lease",
+      "fr": "Avis d'augmentation de loyer et de modification d'une autre condition du bail"
+    },
+    "pdf": {
+      "en": "TAL_806A_E",
+      "fr": "TAL_806_E"
+    },
+    "meta": {
+      "version": "2025",
+      "effective_year": 2025,
+      "source_url": "https://www.tal.gouv.qc.ca/en/forms"
+    },
+    "field_sets": {
+      "fields_to_lessor": {
+        "description": "Fields to be filled by the lessor (landlord) when sending this notice to the lessee (tenant).",
+        "sections": {
+          "recipient_info": {
+            "instruction": "Identify the tenant(s) and the address of the dwelling this notice is being sent to. Leave the second lessee name blank if there is only one tenant.",
+            "optional": false,
+            "fields": {
+              "Nom du locataire": {
+                "label": { "en": "Lessee Name", "fr": "Nom du locataire" },
+                "question": "What is the full name of the lessee (tenant receiving this notice)?",
+                "type": "text",
+                "required": true
+              },
+              "Nom du locataire_2": {
+                "label": { "en": "Lessee Name (2nd)", "fr": "Nom du locataire (2e)" },
+                "question": "Is there a second lessee? If yes, what is their full name?",
+                "type": "text",
+                "required": false
+              },
+              "Adresse du logement loué": {
+                "label": { "en": "Address of Leased Dwelling", "fr": "Adresse du logement loué" },
+                "question": "What is the full address of the leased dwelling?",
+                "type": "text",
+                "required": true
+              }
+            }
+          },
+          "rent_increase": {
+            "instruction": "Select exactly ONE of the four options below to specify how the rent will be increased upon lease renewal. Check the corresponding box on the form.",
+            "optional": false,
+            "select_one": true,
+            "options": {
+              "new_amount": {
+                "label": { "en": "Increased to a new fixed amount", "fr": "Augmenté à un nouveau montant fixe" },
+                "fields": {
+                  "Montant-1": {
+                    "label": { "en": "Select: New fixed amount", "fr": "Sélectionner : Nouveau montant fixe" },
+                    "question": "Check this box to indicate the rent will be increased to a new fixed amount.",
+                    "type": "checkbox",
+                    "auto": true,
+                    "required": true
+                  },
+                  "sera augmenté à": {
+                    "label": { "en": "Current Rent Amount", "fr": "Votre loyer actuel de" },
+                    "question": "What is the current rent amount (before the increase)? This is the 'Your current rent of $___' field.",
+                    "type": "currency",
+                    "required": true
+                  },
+                  "Indiquer le nouveau loyer": {
+                    "label": { "en": "New Rent Amount", "fr": "Sera augmenté à" },
+                    "question": "What will the new rent amount be after the increase?",
+                    "type": "currency",
+                    "required": true
+                  }
+                }
+              },
+              "dollar_amount": {
+                "label": { "en": "Increased by a dollar amount", "fr": "Augmenté d'un montant en dollars" },
+                "fields": {
+                  "Montant-2": {
+                    "label": { "en": "Select: Dollar amount increase", "fr": "Sélectionner : Augmentation en dollars" },
+                    "question": "Check this box to indicate the rent will be increased by a dollar amount.",
+                    "type": "checkbox",
+                    "auto": true,
+                    "required": true
+                  },
+                  "sera augmenté de": {
+                    "label": { "en": "Current Rent Amount", "fr": "Votre loyer actuel de" },
+                    "question": "What is the current rent amount (before the increase)? This is the 'Your current rent of $___' field.",
+                    "type": "currency",
+                    "required": true
+                  },
+                  "Indiquer le montant de laugmentation": {
+                    "label": { "en": "Dollar Increase Amount", "fr": "Sera augmenté de" },
+                    "question": "By how many dollars will the rent increase? Enter the dollar amount of the increase (not the new total rent).",
+                    "type": "currency",
+                    "required": true
+                  }
+                }
+              },
+              "percentage": {
+                "label": { "en": "Increased by a percentage", "fr": "Augmenté d'un pourcentage" },
+                "fields": {
+                  "Montant-3": {
+                    "label": { "en": "Select: Percentage increase", "fr": "Sélectionner : Augmentation en pourcentage" },
+                    "question": "Check this box to indicate the rent will be increased by a percentage.",
+                    "type": "checkbox",
+                    "auto": true,
+                    "required": true
+                  },
+                  "sera augmenté de_2": {
+                    "label": { "en": "Current Rent Amount", "fr": "Votre loyer actuel de" },
+                    "question": "What is the current rent amount (before the increase)? This is the dollar amount shown as 'Your current rent of $___'.",
+                    "type": "currency",
+                    "required": true
+                  },
+                  "pourcentage-1": {
+                    "label": { "en": "Percentage Increase", "fr": "Pourcentage d'augmentation" },
+                    "question": "By what percentage will the rent increase? Enter the percentage number only (e.g. 5 for 5%).",
+                    "type": "percent",
+                    "required": true
+                  }
+                }
+              },
+              "tribunal_review": {
+                "label": { "en": "Under Tribunal review", "fr": "Sous révision du Tribunal" },
+                "fields": {
+                  "Montant-4": {
+                    "label": { "en": "Select: Tribunal review", "fr": "Sélectionner : Révision du Tribunal" },
+                    "question": "Check this box to indicate the rent increase is under Tribunal review.",
+                    "type": "checkbox",
+                    "auto": true,
+                    "required": true
+                  },
+                  "Date-1": {
+                    "label": { "en": "Lease End Date (Tribunal)", "fr": "Date de fin du bail (Tribunal)" },
+                    "question": "What is the current lease end date under tribunal review? Provide the date in YYYY-MM-DD format (e.g. 2026-11-30).",
+                    "type": "date",
+                    "format": "YYYY-MM-DD",
+                    "required": true
+                  },
+                  "pourcentage-2": {
+                    "label": { "en": "Requested Increase (%)", "fr": "Pourcentage demandé" },
+                    "question": "What percentage increase (%) do you want to apply to the rent amount that will be fixed by the Tribunal?",
+                    "type": "percent",
+                    "required": true
+                  }
+                }
+              }
+            }
+          },
+          "new_lease_term": {
+            "instruction": "Specify the start and end dates of the new lease period after the rent increase takes effect.",
+            "optional": false,
+            "fields": {
+              "Date-2": {
+                "label": { "en": "New Lease Start Date", "fr": "Date de début du nouveau bail" },
+                "question": "What is the new lease start date? You MUST provide this in YYYY-MM-DD format (e.g. 2026-12-01). The form has separate Year, Month, Day columns and will not display correctly with any other format.",
+                "type": "date",
+                "format": "YYYY-MM-DD",
+                "required": true
+              },
+              "Date-3": {
+                "label": { "en": "New Lease End Date", "fr": "Date de fin du nouveau bail" },
+                "question": "What is the new lease end date? You MUST provide this in YYYY-MM-DD format (e.g. 2027-11-30). The form has separate Year, Month, Day columns and will not display correctly with any other format.",
+                "type": "date",
+                "format": "YYYY-MM-DD",
+                "required": true
+              }
+            }
+          },
+          "other_modifications": {
+            "instruction": "Describe any other modifications to the lease conditions beyond rent (e.g., garage, heating, appliances, parking).",
+            "optional": true,
+            "condition": "Fill only if there are lease modifications beyond the rent increase. Leave blank if the only change is the rent.",
+            "fields": {
+              "Texte-1": {
+                "label": { "en": "Other Modifications", "fr": "Autres modifications" },
+                "question": "Are there any other modifications to the lease (e.g., garage, heating)? If so, please describe them.",
+                "type": "text",
+                "required": false
+              }
+            }
+          },
+          "lessor_information": {
+            "instruction": "Enter the full contact information of the lessor (landlord) or their authorized representative sending this notice.",
+            "optional": false,
+            "fields": {
+              "Nom du locateur ou du mandataire": {
+                "label": { "en": "Lessor or Agent Name", "fr": "Nom du locateur ou du mandataire" },
+                "question": "What is the full name of the lessor or authorized representative?",
+                "type": "text",
+                "required": true
+              },
+              "Adresse": {
+                "label": { "en": "Lessor Address", "fr": "Adresse" },
+                "question": "What is the address of the lessor or representative?",
+                "type": "text",
+                "required": true
+              },
+              "No de téléphone": {
+                "label": { "en": "Phone Number", "fr": "No de téléphone" },
+                "question": "What is the phone number of the lessor or representative?",
+                "type": "phone",
+                "required": true
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

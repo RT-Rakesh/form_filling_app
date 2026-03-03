@@ -2,6 +2,7 @@
 
 import { useState, useRef, useEffect } from 'react';
 import { ChatMessage as ChatMessageType } from '@/types';
+import { GroupProgress } from '@/types';
 import ChatMessage from './ChatMessage';
 import ContextFilesUpload, { ContextFile, ParseProgress } from './ContextFilesUpload';
 
@@ -16,6 +17,9 @@ interface ChatPanelProps {
   onParseFiles?: (files: File[], parseMode: 'cost_effective' | 'agentic_plus') => Promise<void>;
   isUploadingContext?: boolean;
   parseProgress?: ParseProgress | null;
+  suggestedActions?: string[];
+  onSuggestedAction?: (action: string) => void;
+  groupProgress?: GroupProgress | null;
 }
 
 export default function ChatPanel({
@@ -29,6 +33,9 @@ export default function ChatPanel({
   onParseFiles,
   isUploadingContext = false,
   parseProgress = null,
+  suggestedActions = [],
+  onSuggestedAction,
+  groupProgress = null,
 }: ChatPanelProps) {
   const [input, setInput] = useState('');
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -69,6 +76,32 @@ export default function ChatPanel({
         <p className="text-xs text-foreground-muted">
           Describe what to fill in natural language
         </p>
+
+        {/* Group progress bar */}
+        {groupProgress && groupProgress.total_groups > 0 && (
+          <div className="mt-2">
+            <div className="flex items-center justify-between text-xs text-foreground-muted mb-1">
+              <span>
+                {groupProgress.all_complete
+                  ? 'All sections complete'
+                  : `Section ${groupProgress.current_group_index + 1} of ${groupProgress.total_groups}`
+                }
+              </span>
+              <span>
+                {groupProgress.completed_groups.length} done
+                {groupProgress.skipped_groups.length > 0 && `, ${groupProgress.skipped_groups.length} skipped`}
+              </span>
+            </div>
+            <div className="w-full h-1.5 bg-background-tertiary rounded-full overflow-hidden">
+              <div
+                className="h-full bg-accent rounded-full transition-all duration-300"
+                style={{
+                  width: `${((groupProgress.completed_groups.length + groupProgress.skipped_groups.length) / groupProgress.total_groups) * 100}%`,
+                }}
+              />
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Messages */}
@@ -129,6 +162,22 @@ export default function ChatPanel({
             parseProgress={parseProgress}
             disabled={disabled || isProcessing}
           />
+        </div>
+      )}
+
+      {/* Suggested Actions */}
+      {suggestedActions.length > 0 && !isProcessing && (
+        <div className="px-4 py-2 border-t border-border flex flex-wrap gap-2">
+          {suggestedActions.map((action, idx) => (
+            <button
+              key={idx}
+              onClick={() => onSuggestedAction?.(action)}
+              disabled={disabled || isProcessing}
+              className="px-4 py-2 text-xs font-medium rounded-full bg-accent/10 text-accent border border-accent/30 hover:bg-accent/20 hover:border-accent/50 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {action}
+            </button>
+          ))}
         </div>
       )}
 

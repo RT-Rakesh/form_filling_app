@@ -57,6 +57,16 @@ except ImportError:
     fitz = None
 
 from pdf_processor import detect_form_fields, DetectedField, FieldType
+from form_definitions import (
+    match_form_by_filename,
+    get_field_descriptions,
+    format_definitions_for_prompt,
+    get_group_order,
+    get_group_info,
+    format_single_group_for_prompt,
+    _section_fields,
+    _field_question,
+)
 
 
 # ============================================================================
@@ -87,6 +97,17 @@ class FormFillingSession:
         self.context_files: list = []
         # Anthropic API key for this session (user-provided)
         self.anthropic_api_key: str | None = None
+        # Matched form definition from form_definitions.json (if any)
+        self.form_definition: dict[str, Any] | None = None
+        # Flat {pdf_field_name: description} for the matched form
+        self.field_descriptions: dict[str, str] = {}
+        # ── Group-by-group tracking ───────────────────────────────────
+        self.group_order: list[str] = []          # ordered group keys
+        self.current_group_index: int = 0         # index into group_order
+        self.completed_groups: list[str] = []     # groups filled & confirmed
+        self.skipped_groups: list[str] = []       # conditional groups skipped
+        self.group_mode: bool = False             # True when stepping through groups
+        self.last_commit_group: str | None = None # group key that was last committed
 
     def reset(self):
         """Reset session state for a new form filling operation."""
@@ -101,6 +122,15 @@ class FormFillingSession:
         self.current_pdf_bytes = None
         self.original_pdf_bytes = None
         self.is_continuation = False
+        self.form_definition = None
+        self.field_descriptions = {}
+        # Group-by-group state
+        self.group_order = []
+        self.current_group_index = 0
+        self.completed_groups = []
+        self.skipped_groups = []
+        self.group_mode = False
+        self.last_commit_group = None
         # Don't clear context_files on reset - they persist across form operations
 
     def soft_reset(self):
@@ -108,6 +138,8 @@ class FormFillingSession:
         # Keep doc, fields, and current_pdf_bytes
         self.pending_edits = {}
         # Don't clear applied_edits - we want to track cumulative changes
+        # Preserve group tracking state across turns
+        # (group_order, current_group_index, completed_groups, skipped_groups, group_mode)
 
 
 import sqlite3
@@ -502,6 +534,21 @@ if AGENT_SDK_AVAILABLE:
                 "label": f.friendly_label or f.label_context[:100],
                 "has_options": f.options is not None,
             }
+            # Enrich with curated description from form_definitions.json
+            if session.field_descriptions:
+                native = f.native_field_name or ""
+                desc = session.field_descriptions.get(native)
+                if not desc:
+                    # Also try matching against the raw widget name without path
+                    short_name = native.rsplit(".", 1)[-1] if "." in native else native
+                    # Strip array subscript: "LastName[0]" → "LastName"
+                    bare_name = short_name.split("[")[0] if "[" in short_name else short_name
+                    desc = (
+                        session.field_descriptions.get(short_name)
+                        or session.field_descriptions.get(bare_name)
+                    )
+                if desc:
+                    field_info["description"] = desc
             # Include current value if the field has been filled
             if f.field_id in session.applied_edits:
                 field_info["current_value"] = session.applied_edits[f.field_id]
@@ -579,6 +626,32 @@ if AGENT_SDK_AVAILABLE:
         if not field:
             print(f"[set_field] Field not found: {field_id}")
             return {"content": [{"type": "text", "text": f'{{"error": "Field not found: {field_id}"}}'}]}
+
+        # ── Date normalization ─────────────────────────────────────────
+        # If the field is a date type in the form definition, normalise the
+        # value to strict YYYY-MM-DD before staging it.  This prevents the
+        # agent from writing "December 1, 2026" into a narrow Y/M/D field.
+        _fn = field.native_field_name or ""
+        native_name = _fn.removeprefix("page0_") or field_id.removeprefix("page0_")
+        if session.form_definition:
+            from form_definitions import _load_definitions  # already cached
+            field_type_in_def = None
+            for _fs_key, fs in session.form_definition.get("field_sets", {}).items():
+                for _sec_key, sec in fs.get("sections", {}).items():
+                    all_fields = sec.get("fields", {})
+                    # also search inside options
+                    for _opt_key, opt in sec.get("options", {}).items():
+                        all_fields = {**all_fields, **opt.get("fields", {})}
+                    if native_name in all_fields:
+                        fd = all_fields[native_name]
+                        if isinstance(fd, dict):
+                            field_type_in_def = fd.get("type")
+                        break
+                if field_type_in_def:
+                    break
+
+            if field_type_in_def == "date" and isinstance(value, str):
+                value = _normalize_date_value(value)
 
         # Handle boolean for checkboxes
         if field.field_type == FieldType.CHECKBOX:
@@ -703,6 +776,12 @@ if AGENT_SDK_AVAILABLE:
 
         session.pending_edits.clear()
 
+        # Track which group was last committed (for group-by-group flow)
+        if session.group_mode and session.group_order:
+            if session.current_group_index < len(session.group_order):
+                session.last_commit_group = session.group_order[session.current_group_index]
+                print(f"[commit_edits] Marked last_commit_group = {session.last_commit_group}")
+
         result = {
             "success": len(errors) == 0,
             "applied": applied,
@@ -714,6 +793,81 @@ if AGENT_SDK_AVAILABLE:
         print(f"[commit_edits] Result: {result}")
         return {"content": [{"type": "text", "text": json.dumps(result, indent=2)}]}
 
+    @tool(
+        "advance_to_next_group",
+        "Mark the current group as complete or skipped and advance to the next group.",
+        {
+            "type": "object",
+            "properties": {
+                "group_key": {"type": "string", "description": "The group key being concluded"},
+                "action": {"type": "string", "enum": ["complete", "skip"], "description": "'complete' if filled successfully, 'skip' if the group does not apply"}
+            },
+            "required": ["group_key", "action"]
+        }
+    )
+    async def tool_advance_to_next_group(args: dict[str, Any]) -> dict[str, Any]:
+        """Mark the current group as complete/skipped and advance the pointer."""
+        session = get_current_session()
+        if not session:
+            return {"content": [{"type": "text", "text": '{"error": "No active session"}'}]}
+        if not session.group_mode or not session.group_order:
+            return {"content": [{"type": "text", "text": '{"error": "Not in group-by-group mode"}'}]}
+
+        group_key = args["group_key"]
+        action = args["action"]
+
+        # Validate the group_key matches the current group
+        current_key = session.group_order[session.current_group_index] if session.current_group_index < len(session.group_order) else None
+        if current_key and group_key != current_key:
+            return {"content": [{"type": "text", "text": json.dumps({
+                "error": f"Expected group '{current_key}', got '{group_key}'",
+                "current_group": current_key,
+                "current_index": session.current_group_index,
+            })}]}
+
+        # Update tracking
+        if action == "complete":
+            session.completed_groups.append(group_key)
+            print(f"[advance_group] Completed: {group_key}")
+        elif action == "skip":
+            session.skipped_groups.append(group_key)
+            print(f"[advance_group] Skipped: {group_key}")
+
+        session.current_group_index += 1
+
+        # Build next-group info
+        all_done = session.current_group_index >= len(session.group_order)
+        result: dict[str, Any] = {
+            "success": True,
+            "action": action,
+            "concluded_group": group_key,
+            "completed_count": len(session.completed_groups),
+            "skipped_count": len(session.skipped_groups),
+            "total_groups": len(session.group_order),
+            "all_complete": all_done,
+            "_agent_hint": (
+                "IMPORTANT: Stop here. Do NOT call any more tools. "
+                "Present the next group's information to the user and "
+                "wait for their response before proceeding."
+            ),
+        }
+
+        if not all_done and session.form_definition:
+            next_key = session.group_order[session.current_group_index]
+            next_info = get_group_info(session.form_definition, next_key)
+            result["next_group"] = {
+                "key": next_key,
+                "title": next_key.replace("_", " ").title(),
+                "instruction": next_info.get("instruction", "") if next_info else "",
+                "condition": next_info.get("condition", "") if next_info else "",
+                "field_count": len(_section_fields(next_info)) if next_info else 0,
+            }
+        elif all_done:
+            result["message"] = "All groups have been processed. The form is complete."
+
+        print(f"[advance_group] Progress: {session.current_group_index}/{len(session.group_order)}")
+        return {"content": [{"type": "text", "text": json.dumps(result, indent=2)}]}
+
     # Create the list of tools
     FORM_TOOLS = [
         tool_load_pdf,
@@ -723,6 +877,7 @@ if AGENT_SDK_AVAILABLE:
         tool_set_field,
         tool_get_pending_edits,
         tool_commit_edits,
+        tool_advance_to_next_group,
     ]
 
     # Registry mapping tool name -> async function (for Bedrock dispatch)
@@ -734,6 +889,7 @@ if AGENT_SDK_AVAILABLE:
         "set_field": tool_set_field,
         "get_pending_edits": tool_get_pending_edits,
         "commit_edits": tool_commit_edits,
+        "advance_to_next_group": tool_advance_to_next_group,
     }
 else:
     FORM_TOOLS = []
@@ -874,6 +1030,33 @@ BEDROCK_TOOL_SPECS = [
             },
         }
     },
+    {
+        "toolSpec": {
+            "name": "advance_to_next_group",
+            "description": (
+                "Mark the current group as complete or skipped and advance to the next group. "
+                "Call this ONLY after the user has confirmed the filled values for the current group, "
+                "or to skip a conditional group that does not apply."
+            ),
+            "inputSchema": {
+                "json": {
+                    "type": "object",
+                    "properties": {
+                        "group_key": {
+                            "type": "string",
+                            "description": "The group key being concluded (must match the current group)",
+                        },
+                        "action": {
+                            "type": "string",
+                            "enum": ["complete", "skip"],
+                            "description": "'complete' if filled and confirmed, 'skip' if the group does not apply",
+                        },
+                    },
+                    "required": ["group_key", "action"],
+                }
+            },
+        }
+    },
 ]
 
 
@@ -906,6 +1089,366 @@ async def _execute_tool(name: str, args: dict) -> str:
         return result
 
     return json.dumps(result)
+
+
+# ============================================================================
+# Date Normalization Helper
+# ============================================================================
+
+def _normalize_date_value(raw: str) -> str:
+    """
+    Parse any reasonable date string and return it as YYYY-MM-DD.
+
+    Supports: 2026-12-01, 2026/12/01, 01/12/2026, Dec 1 2026,
+    December 1 2026, dec 1, 2026, 1 december 2026, etc.
+    Falls back to the original string if parsing fails.
+    """
+    import re
+    from datetime import datetime
+
+    raw = raw.strip()
+
+    # Already in YYYY-MM-DD
+    if re.match(r'^\d{4}-\d{1,2}-\d{1,2}$', raw):
+        try:
+            return datetime.strptime(raw, "%Y-%m-%d").strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+
+    # Try common explicit formats
+    _FMTS = [
+        "%Y/%m/%d", "%Y-%m-%d",
+        "%d/%m/%Y", "%m/%d/%Y",
+        "%B %d, %Y", "%b %d, %Y",
+        "%B %d %Y", "%b %d %Y",
+        "%d %B %Y", "%d %b %Y",
+        "%b %d, %Y", "%B %d,%Y",
+    ]
+    for fmt in _FMTS:
+        try:
+            return datetime.strptime(raw, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+
+    # Normalise whitespace / punctuation and retry (e.g. "dec 1 2026")
+    cleaned = re.sub(r'[,]+', ' ', raw)
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    for fmt in _FMTS:
+        try:
+            return datetime.strptime(cleaned, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+
+    print(f"[_normalize_date_value] Could not parse '{raw}' — using as-is")
+    return raw
+
+
+# ============================================================================
+# Confirmation Detection Helper
+# ============================================================================
+
+_CONFIRMATION_PHRASES = {
+    "yes", "yep", "yeah", "yup", "correct", "confirmed",
+    "ok", "okay", "sure", "good", "great", "perfect",
+    "looks good", "all good", "that's correct", "thats correct",
+    "yes correct", "yes that's correct", "yes thats correct",
+    "c'est correct", "oui", "looks right", "all correct",
+    "confirm", "approved", "right", "fine", "go ahead",
+    "move on", "next", "continue", "proceed", "next section",
+    "yes please", "yes thanks", "lgtm",
+}
+
+
+def _looks_like_confirmation(text: str) -> bool:
+    """Return True if *text* looks like a user confirming filled values."""
+    import re
+    cleaned = re.sub(r"[.,!?;:]+", "", text.strip().lower()).strip()
+    # Direct match
+    if cleaned in _CONFIRMATION_PHRASES:
+        return True
+    # Check if the message starts with a confirmation word and is short
+    words = cleaned.split()
+    if len(words) <= 6 and words:
+        first_word = words[0]
+        if first_word in {"yes", "yep", "yeah", "yup", "oui", "ok", "okay", "correct", "sure", "good", "great", "perfect", "confirmed", "fine", "right"}:
+            return True
+    return False
+
+
+# ============================================================================
+# Group-by-Group Helpers
+# ============================================================================
+
+def _build_field_id_map(session: FormFillingSession, group_key: str) -> dict[str, str]:
+    """
+    Build a mapping from form_definitions field names to PDF field_ids.
+
+    Primary: construct field_ids directly from the JSON definition using the
+    pattern "page0_<field_name>" — no PDF loading required.
+
+    Fallback: if session.fields is populated (PDF was loaded), cross-check
+    against detected fields and prefer the detected field_id where available.
+    """
+    if not session.form_definition:
+        return {}
+
+    group = get_group_info(session.form_definition, group_key)
+    if not group:
+        return {}
+
+    all_fields = _section_fields(group)
+    fid_map: dict[str, str] = {}
+
+    # Build a quick lookup from native_field_name → detected field_id
+    detected_by_native: dict[str, str] = {}
+    if session.fields:
+        for f in session.fields:
+            native = f.native_field_name or ""
+            detected_by_native[native] = f.field_id
+            # Also index short / bare names for XFA-style paths
+            short = native.rsplit(".", 1)[-1] if "." in native else native
+            bare = short.split("[")[0] if "[" in short else short
+            detected_by_native.setdefault(short, f.field_id)
+            detected_by_native.setdefault(bare, f.field_id)
+
+    for field_name in all_fields:
+        # Prefer detected field_id; fall back to "page0_<field_name>" from JSON
+        fid = (
+            detected_by_native.get(field_name)
+            or detected_by_native.get(field_name.rsplit(".", 1)[-1])
+            or f"page0_{field_name}"
+        )
+        fid_map[field_name] = fid
+
+    return fid_map
+
+
+def _get_group_filled_status(session: FormFillingSession, group_key: str) -> dict[str, Any]:
+    """
+    Check which fields of a group are already filled in applied_edits.
+    Returns {field_def_name: {"field_id": ..., "value": ...}} for filled fields.
+    """
+    fid_map = _build_field_id_map(session, group_key)
+    filled: dict[str, Any] = {}
+    for def_name, field_id in fid_map.items():
+        if field_id in session.applied_edits:
+            filled[def_name] = {
+                "field_id": field_id,
+                "value": session.applied_edits[field_id],
+            }
+    return filled
+
+
+# ============================================================================
+# Group-by-Group System Prompt Builder
+# ============================================================================
+
+def build_group_system_prompt(
+    session: FormFillingSession,
+    context_section: str = "",
+) -> str:
+    """
+    Build a dynamic system prompt that focuses the agent on a single group.
+
+    The prompt includes:
+    - Form overview and progress tracking
+    - Current group's fields WITH their actual field_ids (so agent doesn't
+      need to call list_all_fields)
+    - Already-filled values
+    - Rules for proposing values, confirming with user, and advancing
+    - Context documents (if any)
+    """
+    form_def = session.form_definition
+    if not form_def:
+        return SYSTEM_PROMPT
+
+    group_order = session.group_order
+    idx = session.current_group_index
+    total = len(group_order)
+
+    title_en = form_def.get("title", {}).get("en", "Unknown form")
+
+    # ── Check if all groups are done ─────────────────────────────────
+    if idx >= total:
+        return (
+            f"You are a form-filling agent. The form \"{title_en}\" has been fully processed.\n\n"
+            f"All {total} groups have been completed or skipped.\n"
+            f"Completed groups: {', '.join(session.completed_groups) or 'none'}\n"
+            f"Skipped groups: {', '.join(session.skipped_groups) or 'none'}\n\n"
+            f"The form is done. Congratulate the user and let them know they can download "
+            f"the filled PDF. If the user wants to change anything, help them modify "
+            f"specific fields using the available tools.\n\n"
+            f"## Available Tools:\n"
+            f"- load_pdf, list_all_fields, search_fields, get_field_details, set_field, "
+            f"get_pending_edits, commit_edits\n"
+        )
+
+    current_key = group_order[idx]
+    current_group = get_group_info(form_def, current_key)
+    group_title = current_key.replace("_", " ").title()
+    has_condition = bool(current_group.get("condition", "")) if current_group else False
+
+    # ── Build field_id map for current group ─────────────────────────
+    fid_map = _build_field_id_map(session, current_key)
+    filled_status = _get_group_filled_status(session, current_key)
+    pdf_loaded = session.doc is not None and len(session.fields) > 0
+
+    # ── Format remaining groups overview ─────────────────────────────
+    remaining_overview = []
+    for i in range(idx + 1, total):
+        k = group_order[i]
+        gi = get_group_info(form_def, k)
+        cond_marker = " ⚠ (conditional)" if gi and gi.get("condition") else ""
+        remaining_overview.append(f"  {i + 1}. {k.replace('_', ' ').title()}{cond_marker}")
+
+    completed_summary = []
+    for k in session.completed_groups:
+        completed_summary.append(f"  ✓ {k.replace('_', ' ').title()}")
+    for k in session.skipped_groups:
+        completed_summary.append(f"  ⊘ {k.replace('_', ' ').title()} (skipped)")
+
+    # ── Build the prompt ─────────────────────────────────────────────
+    parts: list[str] = [
+        f'You are a form-filling agent helping the user fill out "{title_en}" step by step.',
+        "",
+        f"## Progress: Group {idx + 1} of {total} — {group_title}",
+        "",
+    ]
+
+    if completed_summary:
+        parts.append("### Already processed:")
+        parts.extend(completed_summary)
+        parts.append("")
+
+    if remaining_overview:
+        parts.append("### Coming up next:")
+        parts.extend(remaining_overview)
+        parts.append("")
+
+    parts.append("---")
+    parts.append("")
+
+    # ── Current group definition WITH field_ids ──────────────────────
+    group_fields = _section_fields(current_group) if current_group else {}
+    instruction = current_group.get("instruction", "") if current_group else ""
+    condition = current_group.get("condition", "") if current_group else ""
+    is_select_one = current_group.get("select_one", False) if current_group else False
+
+    parts.append(f"### Current Group: {group_title}")
+    if instruction:
+        parts.append(f"Instruction: {instruction}")
+    if condition:
+        parts.append(f"⚠ Condition: {condition}")
+    parts.append("")
+
+    if is_select_one and current_group:
+        parts.append("Select ONE of the following options (check the corresponding box on the form):")
+        for opt_key, opt in current_group.get("options", {}).items():
+            opt_label = opt.get("label", {}).get("en", opt_key.replace("_", " ").title())
+            parts.append(f"  Option [{opt_key}]: {opt_label}")
+            auto_fields: list[str] = []
+            for def_name, field_value in opt.get("fields", {}).items():
+                is_auto = isinstance(field_value, dict) and field_value.get("auto", False)
+                if is_auto:
+                    fid = fid_map.get(def_name, f'(lookup needed: "{def_name}")')
+                    auto_fields.append(f'"{fid}"')
+                    continue  # don't show auto-check fields to the agent as questions
+                question = _field_question(field_value) if isinstance(field_value, dict) else str(field_value)
+                fid = fid_map.get(def_name, f'(lookup needed: "{def_name}")')
+                filled_info = ""
+                if def_name in filled_status:
+                    val = filled_status[def_name]["value"]
+                    filled_info = f' ✅ ALREADY FILLED = "{val}"'
+                parts.append(f'    - field_id: "{fid}" — {question}{filled_info}')
+            if auto_fields:
+                parts.append(f'    ☑ Auto-check: set {", ".join(auto_fields)} to "true" when this option is selected')
+        parts.append("")
+    else:
+        parts.append("Fields to fill (with their exact field_id for set_field):")
+        for def_name, field_value in group_fields.items():
+            question = _field_question(field_value) if isinstance(field_value, dict) else str(field_value)
+            fid = fid_map.get(def_name, f'(lookup needed: "{def_name}")')
+            filled_info = ""
+            if def_name in filled_status:
+                val = filled_status[def_name]["value"]
+                filled_info = f' ✅ ALREADY FILLED = "{val}"'
+            parts.append(f'  - field_id: "{fid}" — {question}{filled_info}')
+        parts.append("")
+
+    # ── PDF loaded state ─────────────────────────────────────────────
+    if pdf_loaded:
+        parts.append(
+            "## PDF Status: ALREADY LOADED\n"
+            "Do NOT call load_pdf again. Use set_field directly with the field_ids above.\n"
+        )
+    else:
+        parts.append(
+            "## PDF Status: NOT YET LOADED\n"
+            f"Call load_pdf(pdf_path=<path>) ONCE before your first set_field call.\n"
+            "The field_ids listed above are derived from the form definition — you already\n"
+            "know them, so do NOT call list_all_fields or search_fields after loading.\n"
+        )
+
+    # ── Workflow rules ────────────────────────────────────────────────
+    if has_condition:
+        parts.append(
+            "## Workflow for this CONDITIONAL group:\n"
+            "1. Read the CONDITION above carefully\n"
+            "2. Ask the user whether this group applies to their situation\n"
+            "   - Quote the condition so they understand what you're asking\n"
+            "3. If the user says NO or it does not apply:\n"
+            "   → Call advance_to_next_group with action='skip'\n"
+            "4. If the user says YES:\n"
+            "   → Proceed with the filling workflow below\n"
+        )
+
+    parts.append(
+        "## Filling Workflow:\n"
+        "1. Look at the fields above and any reference documents provided\n"
+        "2. If you can find relevant information in the reference documents, PROPOSE "
+        "the values you found and ask the user to confirm or correct them\n"
+        "3. If you cannot find information, ask the user for the required details\n"
+        "4. Once you have confirmed values from the user:\n"
+        "   a. Call set_field for EACH field (use the exact field_ids above)\n"
+        "   b. Call commit_edits to save\n"
+        "5. After committing, SHOW the user what you filled and ask:\n"
+        '   "Is everything correct, or would you like to change anything?"\n'
+        "6. If the user wants corrections:\n"
+        "   a. Set the corrected fields and commit again\n"
+        "   b. Ask for confirmation again\n"
+        "7. Once the user confirms everything is correct:\n"
+        "   → Call advance_to_next_group(group_key='" + current_key + "', action='complete')\n"
+    )
+
+    parts.append(
+        "## CRITICAL Rules:\n"
+        "- Do NOT call advance_to_next_group until the user explicitly confirms\n"
+        "- Do NOT fill fields from OTHER groups — only fill the fields listed above\n"
+        "- Do NOT call load_pdf if the PDF is already loaded\n"
+        "- Do NOT call list_all_fields or search_fields — you already have the field_ids above\n"
+        "- ALWAYS ask for confirmation after filling\n"
+        "- For checkboxes use 'true'/'false'\n"
+        "- For dropdowns use exact option values\n"
+        "- Preserve all previously filled fields — do NOT clear or overwrite them\n"
+    )
+
+    parts.append(
+        "## Available Tools:\n"
+        "- set_field: Stage a value for a field (use field_ids from the list above)\n"
+        "- commit_edits: Apply all staged edits and save the PDF\n"
+        "- advance_to_next_group: Mark current group complete/skipped and advance\n"
+        "- load_pdf: Load the PDF file (only if not already loaded)\n"
+        "- list_all_fields: See all form fields (only if you need to discover field_ids)\n"
+        "- get_field_details: Get details about a specific field\n"
+        "- get_pending_edits: Review staged edits before committing\n"
+        "- search_fields: Find fields matching a query\n"
+    )
+
+    # ── Inject context documents ─────────────────────────────────────
+    if context_section:
+        parts.append(context_section)
+
+    return "\n".join(parts)
 
 
 # ============================================================================
@@ -1093,6 +1636,14 @@ def _get_friendly_tool_description(tool_name: str, tool_input: dict) -> str:
     elif tool_name == "mcp__forms__commit_edits" or tool_name == "commit_edits":
         return "Saving filled form..."
 
+    elif tool_name == "advance_to_next_group":
+        action = tool_input.get("action", "")
+        group_key = tool_input.get("group_key", "")
+        group_title = group_key.replace("_", " ").title() if group_key else ""
+        if action == "skip":
+            return f"Skipping group: {group_title}"
+        return f"Completing group: {group_title}"
+
     return None
 
 
@@ -1239,6 +1790,7 @@ async def run_agent_stream(
     original_pdf_bytes: bytes | None = None,
     context_files: list | None = None,
     anthropic_api_key: str | None = None,   # kept for API compat, not used with Bedrock
+    original_filename: str | None = None,
 ):
     """
     Run the form-filling agent via AWS Bedrock and yield streaming events.
@@ -1257,6 +1809,7 @@ async def run_agent_stream(
         original_pdf_bytes: Original (unfilled) PDF bytes – stored on first turn only
         context_files: Parsed reference documents {filename, content, was_parsed}
         anthropic_api_key: Unused with Bedrock (kept for signature compatibility)
+        original_filename: Original uploaded filename (used to match form definitions)
 
     Yields:
         dict: Streaming events consumed by the FastAPI SSE endpoint
@@ -1288,26 +1841,229 @@ async def run_agent_stream(
     if context_files:
         session.context_files = context_files
 
-    # ── Build context section (first turn only) ────────────────────────────
-    context_section = ""
-    if not is_continuation:
-        all_context_files = session.context_files or []
-        if all_context_files:
-            context_parts = []
-            for cf in all_context_files:
-                filename = cf.get("filename", "unknown") if isinstance(cf, dict) else getattr(cf, "filename", "unknown")
-                content = cf.get("content", "") if isinstance(cf, dict) else getattr(cf, "content", "")
-                context_parts.append(f"### {filename}\n{content}")
-            context_section = (
-                "\n## Reference Documents\n"
-                "The user has provided the following documents as context for filling out the "
-                "form. Use information from these documents to fill the form fields accurately.\n\n"
-                + "\n".join(context_parts)
-                + "\n\n---\n"
+    # ── Match against known form definitions ──────────────────────────────
+    if not is_continuation and original_filename:
+        print(f"[Agent Stream] Trying to match filename: '{original_filename}'")
+        match = match_form_by_filename(original_filename)
+        if match:
+            form_key, form_def = match
+            session.form_definition = form_def
+            session.field_descriptions = get_field_descriptions(form_def)
+            # Initialise group-by-group tracking
+            session.group_order = get_group_order(form_def)
+            session.current_group_index = 0
+            session.completed_groups = []
+            session.skipped_groups = []
+            session.group_mode = True
+            print(f"[Agent Stream] Group mode ON — {len(session.group_order)} groups")
+            yield {
+                "type": "status",
+                "message": f"Recognized form: {form_def.get('title', {}).get('en', form_key)}",
+            }
+        else:
+            print(f"[Agent Stream] No form definition matched for '{original_filename}' — using standard flow")
+    elif is_continuation and session.group_mode:
+        print(f"[Agent Stream] Continuation in group mode — group {session.current_group_index + 1}/{len(session.group_order)}")
+    elif is_continuation and not session.group_mode and original_filename:
+        # ── Recovery branch: server restart wiped in-memory group state ──
+        # The session was restored from SQLite (applied_edits survive) but
+        # group tracking fields (group_mode, group_order, etc.) were lost.
+        # Re-match the form from the filename and reconstruct progress.
+        print(f"[Agent Stream] Recovery — re-matching form from '{original_filename}'")
+        match = match_form_by_filename(original_filename)
+        if match:
+            form_key, form_def = match
+            session.form_definition = form_def
+            session.field_descriptions = get_field_descriptions(form_def)
+            session.group_order = get_group_order(form_def)
+            session.group_mode = True
+
+            # Reconstruct completed_groups from applied_edits.
+            # A group counts as completed if ALL its fields have a
+            # matching entry in applied_edits.
+            recovered_completed: list[str] = []
+            for gk in session.group_order:
+                g_info = get_group_info(form_def, gk)
+                if not g_info:
+                    continue
+                g_fields = set(_section_fields(g_info).keys())
+                if not g_fields:
+                    continue
+                # Check if every field in this group has been filled
+                all_filled = True
+                for fname in g_fields:
+                    # applied_edits keys look like "page0_<native_name>"
+                    found = any(
+                        k.endswith(f"_{fname}") or k == fname
+                        for k in session.applied_edits
+                    )
+                    if not found:
+                        all_filled = False
+                        break
+                if all_filled:
+                    recovered_completed.append(gk)
+                else:
+                    break  # groups are sequential — stop at first incomplete
+
+            session.completed_groups = recovered_completed
+            session.skipped_groups = []
+            session.current_group_index = len(recovered_completed)
+            session.last_commit_group = recovered_completed[-1] if recovered_completed else None
+            print(
+                f"[Agent Stream] Recovery complete — group mode ON, "
+                f"{len(recovered_completed)}/{len(session.group_order)} groups recovered, "
+                f"resuming at index {session.current_group_index}"
             )
+            yield {
+                "type": "status",
+                "message": f"Resumed form: {form_def.get('title', {}).get('en', form_key)} — continuing from where you left off",
+            }
+        else:
+            print(f"[Agent Stream] Recovery failed — no form matched for '{original_filename}'")
+    elif is_continuation:
+        print(f"[Agent Stream] Continuation — standard (non-group) mode")
+
+    # ── Pre-load PDF skipped ───────────────────────────────────────────────
+    # Field IDs are now derived directly from the JSON form definition
+    # (pattern: "page0_<field_name>") so we no longer need to parse the PDF
+    # at session start just to build the system prompt.  The agent will still
+    # call load_pdf before set_field — that single load is the only one needed.
+
+    # ── Build context section ──────────────────────────────────────────────
+    # Context is injected into every turn (including continuations) so the
+    # agent can reference documents when filling each group.
+    context_section = ""
+    all_context_files = session.context_files or []
+    if all_context_files:
+        context_parts = []
+        for cf in all_context_files:
+            filename = cf.get("filename", "unknown") if isinstance(cf, dict) else getattr(cf, "filename", "unknown")
+            content = cf.get("content", "") if isinstance(cf, dict) else getattr(cf, "content", "")
+            context_parts.append(f"### {filename}\n{content}")
+        context_section = (
+            "\n## Reference Documents\n"
+            "The user has provided the following documents as context for filling out the "
+            "form. Use information from these documents to fill the form fields accurately.\n\n"
+            + "\n".join(context_parts)
+            + "\n\n---\n"
+        )
+
+    # ── Yield group_progress event (if in group mode) ─────────────────────
+    if session.group_mode and session.group_order:
+        idx = session.current_group_index
+        total_g = len(session.group_order)
+        if idx < total_g:
+            current_key = session.group_order[idx]
+            current_info = get_group_info(session.form_definition, current_key)
+            yield {
+                "type": "group_progress",
+                "current_group_index": idx,
+                "total_groups": total_g,
+                "current_group_key": current_key,
+                "current_group_title": current_key.replace("_", " ").title(),
+                "has_condition": bool(current_info.get("condition", "")) if current_info else False,
+                "completed_groups": list(session.completed_groups),
+                "skipped_groups": list(session.skipped_groups),
+            }
+        else:
+            yield {
+                "type": "group_progress",
+                "current_group_index": idx,
+                "total_groups": total_g,
+                "current_group_key": None,
+                "current_group_title": None,
+                "all_complete": True,
+                "completed_groups": list(session.completed_groups),
+                "skipped_groups": list(session.skipped_groups),
+            }
 
     # ── Build initial user prompt ─────────────────────────────────────────
-    if is_continuation:
+    if session.group_mode and session.group_order:
+        # Group-by-group mode: tailored prompt per group
+        idx = session.current_group_index
+        total_g = len(session.group_order)
+
+        if idx >= total_g:
+            # All groups done — user is sending a follow-up
+            prompt = (
+                f"All groups in this form have been processed.\n\n"
+                f"PDF Path: {pdf_path}\n"
+                f"Output Path: {output_path or pdf_path}\n\n"
+                f"User's message: {instructions}\n\n"
+                f"Help the user with any remaining questions or modifications."
+            )
+        elif is_continuation and instructions.strip():
+            # User is replying within a group (answering questions / confirming)
+            current_key = session.group_order[idx]
+            group_title = current_key.replace("_", " ").title()
+            out = output_path or pdf_path.replace(".pdf", "_filled.pdf")
+
+            # Detect if user is confirming after a commit
+            user_is_confirming = (
+                session.last_commit_group == current_key
+                and _looks_like_confirmation(instructions)
+            )
+
+            if user_is_confirming:
+                # Fields were already committed and user confirmed.
+                # Tell the agent to just call advance_to_next_group.
+                filled = _get_group_filled_status(session, current_key)
+                filled_summary = ", ".join(
+                    f'"{n}" = "{v["value"]}"' for n, v in filled.items()
+                )
+                prompt = (
+                    f"PDF Path: {pdf_path}\n"
+                    f"Output Path: {out}\n\n"
+                    f"Group: {group_title} (group {idx + 1} of {total_g})\n\n"
+                    f"The following fields have already been filled and committed:\n"
+                    f"  {filled_summary}\n\n"
+                    f"The user has confirmed the values are correct: \"{instructions}\"\n\n"
+                    f"ACTION REQUIRED: Call advance_to_next_group(group_key='{current_key}', action='complete') "
+                    f"to move to the next section. Do NOT call any other tools. "
+                    f"After advancing, briefly tell the user you're moving to the next section."
+                )
+                print(f"[Agent Stream] User confirmed group '{current_key}' — prompt directs to advance")
+            else:
+                # User is providing info or responding to a question
+                prompt = (
+                    f"PDF Path: {pdf_path}\n"
+                    f"Output Path: {out}\n\n"
+                    f"Group: {group_title} (group {idx + 1} of {total_g})\n\n"
+                    f"User's response: {instructions}\n\n"
+                    f"Continue the workflow for this group based on the user's response.\n"
+                    f"Use the field_ids from the system prompt to call set_field directly "
+                    f"(do NOT call load_pdf or list_all_fields).\n"
+                    f"After committing, show the user what you filled and ask for confirmation."
+                )
+        else:
+            # First message for this group (either idx==0 or agent just advanced)
+            current_key = session.group_order[idx]
+            group_title = current_key.replace("_", " ").title()
+
+            # Build overview for the very first group
+            overview_text = ""
+            if idx == 0:
+                title_en = session.form_definition.get("title", {}).get("en", "this form")
+                group_names = [k.replace("_", " ").title() for k in session.group_order]
+                group_list = "\n".join(f"  {i+1}. {n}" for i, n in enumerate(group_names))
+                overview_text = (
+                    f"This form (\"{title_en}\") has {total_g} sections to fill:\n"
+                    f"{group_list}\n\n"
+                    f"We'll go through them one by one. Let's start with the first section.\n\n"
+                )
+
+            prompt = (
+                f"Please help fill out this PDF form group by group.\n"
+                f"{context_section}\n"
+                f"PDF Path: {pdf_path}\n"
+                f"Output Path: {output_path or pdf_path.replace('.pdf', '_filled.pdf')}\n\n"
+                f"{overview_text}"
+                f"Instructions: {instructions}\n\n"
+                f"Focus on group \"{group_title}\" (group {idx + 1} of {total_g}). "
+                f"The system prompt has the field_ids you need. "
+                f"Start by loading the PDF, then ask the user for the information needed."
+            )
+    elif is_continuation:
         edits_summary = ""
         if previous_edits:
             edits_list = [f"  - {k}: {v}" for k, v in list(previous_edits.items())[:10]]
@@ -1341,7 +2097,32 @@ async def run_agent_stream(
     # ── Bedrock agentic loop ──────────────────────────────────────────────
     yield {"type": "status", "message": "Connecting to AWS Bedrock..."}
 
-    system_prompt = CONTINUATION_SYSTEM_PROMPT if is_continuation else SYSTEM_PROMPT
+    # ── Select the system prompt ──────────────────────────────────────────
+    if session.group_mode and session.group_order:
+        system_prompt = build_group_system_prompt(session, context_section)
+    elif is_continuation:
+        system_prompt = CONTINUATION_SYSTEM_PROMPT
+        # Inject form defs for non-group continuations
+        if session.form_definition:
+            defs_text = format_definitions_for_prompt(session.form_definition)
+            system_prompt += (
+                "\n\n## Known Form Field Definitions\n"
+                "The uploaded PDF matches a known form. Use the exact PDF field names and "
+                "descriptions below to fill fields precisely. Respect group conditions — "
+                "skip groups whose conditions don't apply based on the user's instructions.\n\n"
+                + defs_text
+            )
+    else:
+        system_prompt = SYSTEM_PROMPT
+        if session.form_definition:
+            defs_text = format_definitions_for_prompt(session.form_definition)
+            system_prompt += (
+                "\n\n## Known Form Field Definitions\n"
+                "The uploaded PDF matches a known form. Use the exact PDF field names and "
+                "descriptions below to fill fields precisely. Respect group conditions — "
+                "skip groups whose conditions don't apply based on the user's instructions.\n\n"
+                + defs_text
+            )
     messages: list[dict] = [{"role": "user", "content": [{"text": prompt}]}]
     bedrock = get_bedrock_client()
 
@@ -1475,6 +2256,7 @@ async def run_agent_stream(
 
             # ── Execute tools and append results ──────────────────────────
             tool_results_content: list[dict] = []
+            advanced_group = False
             for tu in tool_uses:
                 result_str = await _execute_tool(tu["name"], tu.get("input", {}))
                 print(f"[Agent] Tool result ({tu['name']}): {result_str[:200]}")
@@ -1484,7 +2266,66 @@ async def run_agent_stream(
                         "content": [{"text": result_str}],
                     }
                 })
+                if tu["name"] == "advance_to_next_group":
+                    advanced_group = True
             messages.append({"role": "user", "content": tool_results_content})
+
+            # ── After advancing group, yield progress then auto-present the next group ──
+            if advanced_group and session.group_mode and session.group_order:
+                g_idx = session.current_group_index
+                g_total = len(session.group_order)
+                all_done = g_idx >= g_total
+                progress_event = {
+                    "type": "group_progress",
+                    "current_group_index": g_idx,
+                    "total_groups": g_total,
+                    "completed_groups": list(session.completed_groups),
+                    "skipped_groups": list(session.skipped_groups),
+                    "all_complete": all_done,
+                }
+                if not all_done:
+                    next_key = session.group_order[g_idx]
+                    next_info = get_group_info(session.form_definition, next_key)
+                    progress_event["current_group_key"] = next_key
+                    progress_event["current_group_title"] = next_key.replace("_", " ").title()
+                    progress_event["has_condition"] = bool(next_info.get("condition", "")) if next_info else False
+                else:
+                    progress_event["current_group_key"] = None
+                    progress_event["current_group_title"] = None
+                yield progress_event
+
+                # ── Auto-continue: immediately present the next group ─────
+                # Without this, the model only says "moving on..." and stops
+                # because the system prompt still describes the OLD group.
+                # We rebuild the system prompt for the new group, reset the
+                # message history, and continue the loop so the model can
+                # present the next group's fields in the same SSE stream.
+                if not all_done:
+                    next_key = session.group_order[g_idx]
+                    group_title = next_key.replace("_", " ").title()
+                    out = output_path or pdf_path.replace(".pdf", "_filled.pdf")
+
+                    # Rebuild system prompt for the new group
+                    system_prompt = build_group_system_prompt(session, context_section)
+
+                    # Fresh conversation for the new group
+                    messages = [{"role": "user", "content": [{"text": (
+                        f"PDF Path: {pdf_path}\n"
+                        f"Output Path: {out}\n\n"
+                        f"Group: {group_title} (group {g_idx + 1} of {g_total})\n\n"
+                        f"Present the fields in this section to the user. For each field:\n"
+                        f"- Check the reference documents for relevant information\n"
+                        f"- Suggest pre-filled values where possible\n"
+                        f"- Ask the user to confirm or provide the values\n\n"
+                        f"Use the field_ids from the system prompt to call set_field directly.\n"
+                        f"Do NOT call load_pdf or list_all_fields — you already have the field_ids."
+                    )}]}]
+
+                    print(f"[Agent Stream] Auto-continuing to present group '{next_key}'")
+                    yield {"type": "status", "message": f"Section: {group_title}"}
+                    continue  # Next iteration uses new system_prompt + messages
+
+                # If all groups done, let the model wrap up naturally
 
         else:
             print(f"[Agent Stream] Reached max turns ({_MAX_AGENT_TURNS})")
@@ -1520,6 +2361,15 @@ async def run_agent_stream(
             "total_input_tokens": total_input_tokens,
             "total_output_tokens": total_output_tokens,
         },
+        # Group-by-group progress
+        "group_mode": session.group_mode,
+        "group_progress": {
+            "current_group_index": session.current_group_index,
+            "total_groups": len(session.group_order),
+            "completed_groups": list(session.completed_groups),
+            "skipped_groups": list(session.skipped_groups),
+            "all_complete": session.current_group_index >= len(session.group_order),
+        } if session.group_mode else None,
     }
 
 

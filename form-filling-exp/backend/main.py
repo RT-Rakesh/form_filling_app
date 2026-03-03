@@ -551,6 +551,7 @@ async def fill_pdf_agent_stream(
                 user_session_id=user_session_id,
                 original_pdf_bytes=pdf_bytes if not is_continuation else None,
                 anthropic_api_key=None,
+                original_filename=file.filename,
             ):
                 message_count += 1
                 # Convert message to JSON and send as SSE
@@ -565,8 +566,8 @@ async def fill_pdf_agent_stream(
                 with open(output_path, 'rb') as f:
                     pdf_hex = f.read().hex()
                 yield f"data: {json.dumps({'type': 'pdf_ready', 'pdf_bytes': pdf_hex})}\n\n"
-            else:
-                yield f"data: {json.dumps({'type': 'error', 'error': 'No output PDF generated'})}\n\n"
+            # else: no output PDF is normal when the agent is asking the user
+            # for more information — don't emit an error for this case
                 
         except ValueError as e:
             yield f"data: {json.dumps({'type': 'error', 'error': str(e)})}\n\n"

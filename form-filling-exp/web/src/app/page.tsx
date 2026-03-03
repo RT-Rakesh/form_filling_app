@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useCallback, useEffect } from 'react';
-import { ChatMessage, FormField, PdfDisplayMode, StreamEvent, AgentLogEntry } from '@/types';
+import { ChatMessage, FormField, PdfDisplayMode, StreamEvent, AgentLogEntry, GroupProgress } from '@/types';
 import { analyzePdf, streamAgentFill, hexToBytes, getSessionPdf, getSessionOriginalPdf, streamParseFiles, getSessionContextFiles } from '@/lib/api';
 import { ContextFile, ParseProgress } from '@/components/ContextFilesUpload';
 import {
@@ -43,6 +43,13 @@ export default function Home() {
   const [contextFiles, setContextFiles] = useState<ContextFile[]>([]);
   const [isUploadingContext, setIsUploadingContext] = useState(false);
   const [parseProgress, setParseProgress] = useState<ParseProgress | null>(null);
+  // Suggested action buttons shown in chat (e.g., "Help me fill this form")
+  const [suggestedActions, setSuggestedActions] = useState<string[]>([]);
+  // Group-by-group progress tracking
+  const [groupProgress, setGroupProgress] = useState<GroupProgress | null>(null);
+  // Tracks whether the first agent turn has completed (for continuation detection)
+  // In Bedrock mode agentSessionId is always null, so we use this flag instead
+  const [agentStarted, setAgentStarted] = useState(false);
 
   // Initialize session from URL or create new one
   useEffect(() => {
@@ -137,6 +144,8 @@ export default function Home() {
       setAgentSessionId(null);  // Clear agent session when resetting
       setUserSessionId(null);  // Clear user session when resetting
       setContextFiles([]);  // Clear context files when resetting
+      setAgentStarted(false);  // Reset agent started flag
+      setGroupProgress(null);  // Clear group progress
       return;
     }
 
@@ -148,6 +157,8 @@ export default function Home() {
     setAgentSessionId(null);  // Clear agent session for new file
     setUserSessionId(null);  // Clear user session for new file
     setContextFiles([]);  // Clear context files for new file
+    setAgentStarted(false);  // Reset agent started flag
+    setGroupProgress(null);  // Clear group progress
     setIsAnalyzing(true);
 
     try {
@@ -160,6 +171,8 @@ export default function Home() {
           ...prev,
           createMessage('system', `Detected ${result.field_count} fillable fields in the PDF`),
         ]);
+        // Show suggested action button instead of auto-sending
+        setSuggestedActions(['Help me fill this form']);
       } else {
         setMessages((prev) => [
           ...prev,
@@ -267,9 +280,12 @@ export default function Home() {
 
       setIsProcessing(true);
       setStatusMessage('Starting agent...');
+      setSuggestedActions([]); // Clear suggested actions when sending
 
-      // Determine if this is a continuation (we have a previous agent session)
-      const isContinuation = Boolean(agentSessionId && filledPdfBytes);
+      // Determine if this is a continuation.
+      // In Bedrock mode agentSessionId is always null, so we rely on
+      // agentStarted which is set to true after the first successful turn.
+      const isContinuation = agentStarted;
 
       let finalContent = '';
       let lastAssistantText = ''; // Claude's actual response text
@@ -331,6 +347,12 @@ export default function Home() {
             if (event.user_session_id) {
               newUserSessionId = event.user_session_id;
             }
+            // Update group progress from complete event
+            if (event.group_progress) {
+              setGroupProgress(event.group_progress);
+            }
+            // Mark agent as started so subsequent messages are treated as continuations
+            setAgentStarted(true);
             const totalEdits = newAppliedEdits ? Object.keys(newAppliedEdits).length : appliedCount;
             // Prefer Claude's actual response text; fall back to a generic summary
             if (lastAssistantText) {
@@ -350,7 +372,24 @@ export default function Home() {
           }
 
           if (event.type === 'error') {
-            finalContent = event.error || 'An error occurred';
+            // Only use the error as the chat bubble if Claude hasn't already spoken.
+            // When the agent is conversing (asking for info), there may be
+            // infrastructure-level "errors" (e.g., no PDF generated yet) that
+            // should not overwrite Claude's useful response.
+            if (!lastAssistantText) {
+              finalContent = event.error || 'An error occurred';
+            }
+          }
+
+          // Handle group progress events
+          if (event.type === 'group_progress') {
+            setGroupProgress({
+              current_group_index: event.current_group_index ?? 0,
+              total_groups: event.total_groups ?? 0,
+              completed_groups: event.completed_groups ?? [],
+              skipped_groups: event.skipped_groups ?? [],
+              all_complete: event.all_complete ?? false,
+            });
           }
         }
 
@@ -432,6 +471,15 @@ export default function Home() {
     [file, filledPdfBytes, appliedEdits, agentSessionId, userSessionId, sessionId, fields, messages]
   );
 
+  // Handler for suggested action button clicks
+  const handleSuggestedAction = useCallback(
+    (action: string) => {
+      setSuggestedActions([]);
+      handleSendMessage(action);
+    },
+    [handleSendMessage]
+  );
+
   // Handler for when API keys are validated / skipped
   const handleApiKeysValidated = useCallback((llama: string, _anthropic: string) => {
     setLlamaApiKey(llama || null);
@@ -511,6 +559,9 @@ export default function Home() {
             onParseFiles={handleParseFiles}
             isUploadingContext={isUploadingContext}
             parseProgress={parseProgress}
+            suggestedActions={suggestedActions}
+            onSuggestedAction={handleSuggestedAction}
+            groupProgress={groupProgress}
           />
         </div>
       </main>
@@ -615,6 +666,26 @@ function createLogEntry(event: StreamEvent): AgentLogEntry | null {
         timestamp,
         content: 'Form filled successfully',
       };
+
+    case 'group_progress': {
+      const idx = event.current_group_index ?? 0;
+      const total = event.total_groups ?? 0;
+      const title = event.current_group_title;
+      if (event.all_complete) {
+        return {
+          id,
+          type: 'status',
+          timestamp,
+          content: `All ${total} sections complete`,
+        };
+      }
+      return {
+        id,
+        type: 'status',
+        timestamp,
+        content: title ? `Section ${idx + 1}/${total}: ${title}` : `Section ${idx + 1}/${total}`,
+      };
+    }
 
     default:
       return null;

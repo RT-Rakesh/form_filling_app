@@ -46,7 +46,7 @@ export interface ToolCall {
 
 // Streaming event types from agent
 export interface StreamEvent {
-  type: 'init' | 'status' | 'tool_use' | 'user' | 'assistant' | 'complete' | 'pdf_ready' | 'error';
+  type: 'init' | 'status' | 'tool_use' | 'user' | 'assistant' | 'complete' | 'pdf_ready' | 'error' | 'group_progress';
   message?: string;
   error?: string;
   text?: string;
@@ -57,6 +57,27 @@ export interface StreamEvent {
   session_id?: string;  // Agent session ID for resuming conversations
   user_session_id?: string;  // User's form-filling session ID (for concurrent user support)
   pdf_bytes?: string;
+  // Group-by-group progress
+  group_mode?: boolean;
+  group_progress?: GroupProgress | null;
+  // group_progress event fields
+  current_group_index?: number;
+  total_groups?: number;
+  current_group_key?: string | null;
+  current_group_title?: string | null;
+  has_condition?: boolean;
+  all_complete?: boolean;
+  completed_groups?: string[];
+  skipped_groups?: string[];
+}
+
+// Group-by-group progress tracking
+export interface GroupProgress {
+  current_group_index: number;
+  total_groups: number;
+  completed_groups: string[];
+  skipped_groups: string[];
+  all_complete: boolean;
 }
 
 // Session state
