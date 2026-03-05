@@ -1,36 +1,55 @@
 'use client';
 
-import { FormField, PdfDisplayMode } from '@/types';
-import PdfUpload from './PdfUpload';
-import FormFields from './FormFields';
+import { FormField, PdfDisplayMode, CatalogForm, FormFieldsStructure } from '@/types';
+import FormCatalog from './FormCatalog';
+import FormFieldsSidebar from './FormFieldsSidebar';
 import PdfViewer from './PdfViewer';
 
+export type LeftPanelView = 'catalog' | 'summary' | 'filling';
+
 interface LeftPanelProps {
-  file: File | null;
-  onFileSelect: (file: File | null) => void;
-  fields: FormField[];
-  originalPdfBytes: Uint8Array | null;  // For restored sessions
+  view: LeftPanelView;
+  // Catalog
+  onSelectForm: (form: CatalogForm, lang: string) => void;
+  // Summary
+  selectedForm: CatalogForm | null;
+  selectedLang: string;
+  onStartFilling: () => void;
+  onBackToCatalog: () => void;
+  // PDF viewer
+  file?: File | null;
+  originalPdfBytes: Uint8Array | null;
   filledPdfBytes: Uint8Array | null;
   pdfDisplayMode: PdfDisplayMode;
   onPdfDisplayModeChange: (mode: PdfDisplayMode) => void;
-  isAnalyzing: boolean;
+  // Fields sidebar
+  formFieldsStructure: FormFieldsStructure | null;
+  appliedEdits: Record<string, unknown> | null;
+  // State
+  isAnalyzing?: boolean;
   isProcessing: boolean;
 }
 
 export default function LeftPanel({
+  view,
+  onSelectForm,
+  selectedForm,
+  selectedLang,
+  onStartFilling,
+  onBackToCatalog,
   file,
-  onFileSelect,
-  fields,
   originalPdfBytes,
   filledPdfBytes,
   pdfDisplayMode,
   onPdfDisplayModeChange,
+  formFieldsStructure,
+  appliedEdits,
   isAnalyzing,
   isProcessing,
 }: LeftPanelProps) {
   const handleReset = () => {
     if (!isProcessing) {
-      onFileSelect(null);
+      onBackToCatalog();
     }
   };
 
@@ -41,10 +60,12 @@ export default function LeftPanel({
         <div>
           <h2 className="text-sm font-semibold">Form</h2>
           <p className="text-xs text-foreground-muted">
-            {file ? file.name : 'Upload and preview your PDF'}
+            {view === 'catalog' && 'Select a form to get started'}
+            {view === 'summary' && (selectedForm ? (selectedLang === 'fr' ? selectedForm.title.fr : selectedForm.title.en) : 'Form summary')}
+            {view === 'filling' && (selectedForm ? (selectedLang === 'fr' ? selectedForm.title.fr : selectedForm.title.en) : 'Filling form')}
           </p>
         </div>
-        {file && (
+        {view === 'filling' && (
           <button
             onClick={handleReset}
             disabled={isProcessing}
@@ -59,54 +80,97 @@ export default function LeftPanel({
       </div>
 
       {/* Content */}
-      <div className="flex-1 flex flex-col p-4 gap-4 overflow-hidden">
-        {/* Upload section - only show when no file is selected AND no restored PDF bytes */}
-        {!file && !originalPdfBytes && !filledPdfBytes && (
-          <div className="flex-1 flex items-center justify-center">
-            <div className="w-full max-w-md">
-              <PdfUpload
-                onFileSelect={onFileSelect}
-                selectedFile={file}
-                disabled={isProcessing}
+      <div className="flex-1 flex flex-col overflow-hidden">
+        {/* ── Catalog view ── */}
+        {view === 'catalog' && (
+          <FormCatalog onSelectForm={onSelectForm} disabled={isProcessing} />
+        )}
+
+        {/* ── Summary view ── */}
+        {view === 'summary' && selectedForm && (
+          <div className="flex-1 flex flex-col overflow-hidden p-4 gap-4">
+            {isAnalyzing && (
+              <div className="flex-1 flex items-center justify-center">
+                <div className="flex items-center gap-3 text-foreground-muted">
+                  <div className="w-5 h-5 border-2 border-current border-t-transparent rounded-full animate-spin" />
+                  <span className="text-sm">Loading...</span>
+                </div>
+              </div>
+            )}
+
+            {originalPdfBytes && !isAnalyzing && (
+              <PdfViewer
+                originalFile={null}
+                originalPdfBytes={originalPdfBytes}
+                filledPdfBytes={null}
+                mode="original"
+                onModeChange={() => {}}
               />
-            </div>
+            )}
+
+            {formFieldsStructure && !isAnalyzing && (
+              <details className="flex-shrink-0 border-t border-border pt-3">
+                <summary className="cursor-pointer text-sm font-medium text-foreground-secondary hover:text-foreground transition-colors py-1 flex items-center gap-2 select-none">
+                  <svg className="w-4 h-4 transition-transform [details[open]>&]:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
+                  </svg>
+                  Form Fields
+                </summary>
+                <div className="mt-2 max-h-[250px] overflow-y-auto">
+                  <FormFieldsSidebar
+                    structure={formFieldsStructure}
+                    appliedEdits={null}
+                    lang={selectedLang}
+                  />
+                </div>
+              </details>
+            )}
           </div>
         )}
 
-        {/* Loading state */}
-        {isAnalyzing && (
-          <div className="flex-1 flex items-center justify-center">
-            <div className="flex items-center gap-3 text-foreground-muted">
-              <div className="w-5 h-5 border-2 border-current border-t-transparent rounded-full animate-spin" />
-              <span className="text-sm">Analyzing PDF...</span>
-            </div>
+        {/* ── Filling view ── */}
+        {view === 'filling' && (
+          <div className="flex-1 flex flex-col overflow-hidden p-4 gap-4">
+            {/* Loading state */}
+            {isAnalyzing && (
+              <div className="flex-1 flex items-center justify-center">
+                <div className="flex items-center gap-3 text-foreground-muted">
+                  <div className="w-5 h-5 border-2 border-current border-t-transparent rounded-full animate-spin" />
+                  <span className="text-sm">Loading...</span>
+                </div>
+              </div>
+            )}
+
+            {/* PDF Viewer */}
+            {(originalPdfBytes || filledPdfBytes) && !isAnalyzing && (
+              <PdfViewer
+                originalFile={file || null}
+                originalPdfBytes={originalPdfBytes}
+                filledPdfBytes={filledPdfBytes}
+                mode={pdfDisplayMode}
+                onModeChange={onPdfDisplayModeChange}
+              />
+            )}
+
+            {/* Fields sidebar from JSON definition */}
+            {formFieldsStructure && !isAnalyzing && (
+              <details className="flex-shrink-0 border-t border-border pt-3" open>
+                <summary className="cursor-pointer text-sm font-medium text-foreground-secondary hover:text-foreground transition-colors py-1 flex items-center gap-2 select-none">
+                  <svg className="w-4 h-4 transition-transform [details[open]>&]:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
+                  </svg>
+                  Form Fields
+                </summary>
+                <div className="mt-2 max-h-[250px] overflow-y-auto">
+                  <FormFieldsSidebar
+                    structure={formFieldsStructure}
+                    appliedEdits={appliedEdits}
+                    lang={selectedLang}
+                  />
+                </div>
+              </details>
+            )}
           </div>
-        )}
-
-        {/* PDF Viewer - takes full space when file is present OR we have restored PDF bytes */}
-        {(file || originalPdfBytes || filledPdfBytes) && !isAnalyzing && (
-          <PdfViewer
-            originalFile={file}
-            originalPdfBytes={originalPdfBytes}
-            filledPdfBytes={filledPdfBytes}
-            mode={pdfDisplayMode}
-            onModeChange={onPdfDisplayModeChange}
-          />
-        )}
-
-        {/* Fields panel - collapsible at bottom */}
-        {fields.length > 0 && !isAnalyzing && (
-          <details className="flex-shrink-0 border-t border-border pt-3">
-            <summary className="cursor-pointer text-sm font-medium text-foreground-secondary hover:text-foreground transition-colors py-1 flex items-center gap-2 select-none">
-              <svg className="w-4 h-4 transition-transform [details[open]>&]:rotate-90" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
-              </svg>
-              Detected Fields ({fields.length})
-            </summary>
-            <div className="mt-2 max-h-[200px] overflow-y-auto">
-              <FormFields fields={fields} />
-            </div>
-          </details>
         )}
       </div>
     </div>

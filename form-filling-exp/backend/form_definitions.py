@@ -281,6 +281,159 @@ def format_single_group_for_prompt(
 # Prompt formatting
 # ---------------------------------------------------------------------------
 
+def get_form_catalog() -> list[dict[str, Any]]:
+    """
+    Return a catalog of all available forms for the frontend form selector.
+
+    Each entry contains: key, title, pdf stems, section summaries, and total
+    field count.  No LLM calls — pure JSON transformation.
+    """
+    defs = _load_definitions()
+    catalog: list[dict[str, Any]] = []
+
+    for form_key, form_def in defs.items():
+        if form_key.startswith("_") or not isinstance(form_def, dict):
+            continue
+
+        title = form_def.get("title", {})
+        pdf = form_def.get("pdf", {})
+        meta = form_def.get("meta", {})
+
+        # Build section summaries
+        sections_summary: list[dict[str, Any]] = []
+        total_fields = 0
+
+        field_sets = form_def.get("field_sets", {})
+        # Use the first field_set
+        if field_sets:
+            field_set = next(iter(field_sets.values()))
+            for sec_key, sec in field_set.get("sections", {}).items():
+                sec_fields = _section_fields(sec)
+                field_count = len(sec_fields)
+                total_fields += field_count
+                sections_summary.append({
+                    "key": sec_key,
+                    "label": sec_key.replace("_", " ").title(),
+                    "instruction": sec.get("instruction", ""),
+                    "optional": sec.get("optional", True),
+                    "select_one": sec.get("select_one", False),
+                    "field_count": field_count,
+                })
+
+        catalog.append({
+            "key": form_key,
+            "title": title,
+            "pdf": pdf,
+            "meta": meta,
+            "sections": sections_summary,
+            "total_fields": total_fields,
+        })
+
+    return catalog
+
+
+def get_form_by_key(form_key: str) -> dict[str, Any] | None:
+    """Look up a form definition by its key. Returns None if not found."""
+    defs = _load_definitions()
+    val = defs.get(form_key)
+    if isinstance(val, dict) and not form_key.startswith("_"):
+        return val
+    return None
+
+
+def get_form_fields_structured(
+    form_def: dict[str, Any],
+    role: str | None = None,
+) -> dict[str, Any]:
+    """
+    Return the full field structure for a form, organised by section.
+
+    Used by the frontend sidebar to render fields grouped by section with
+    labels, types, and required/optional info.
+    """
+    field_sets = form_def.get("field_sets", {})
+    if not field_sets:
+        return {"sections": {}}
+
+    if role and role in field_sets:
+        field_set = field_sets[role]
+    else:
+        field_set = next(iter(field_sets.values()))
+
+    result_sections: dict[str, Any] = {}
+    for sec_key, sec in field_set.get("sections", {}).items():
+        sec_out: dict[str, Any] = {
+            "label": sec_key.replace("_", " ").title(),
+            "instruction": sec.get("instruction", ""),
+            "optional": sec.get("optional", True),
+            "select_one": sec.get("select_one", False),
+        }
+        if sec.get("select_one"):
+            options_out: dict[str, Any] = {}
+            for opt_key, opt in sec.get("options", {}).items():
+                fields_out: dict[str, Any] = {}
+                for fn, fv in opt.get("fields", {}).items():
+                    if isinstance(fv, dict):
+                        fields_out[fn] = {
+                            "label": fv.get("label", {}),
+                            "type": fv.get("type", "text"),
+                            "required": fv.get("required", True),
+                            "auto": fv.get("auto", False),
+                        }
+                    else:
+                        fields_out[fn] = {"label": {}, "type": "text", "required": True}
+                options_out[opt_key] = {
+                    "label": opt.get("label", {}),
+                    "fields": fields_out,
+                }
+            sec_out["options"] = options_out
+        else:
+            fields_out = {}
+            for fn, fv in sec.get("fields", {}).items():
+                if isinstance(fv, dict):
+                    fields_out[fn] = {
+                        "label": fv.get("label", {}),
+                        "type": fv.get("type", "text"),
+                        "required": fv.get("required", True),
+                    }
+                else:
+                    fields_out[fn] = {"label": {}, "type": "text", "required": True}
+            sec_out["fields"] = fields_out
+
+        result_sections[sec_key] = sec_out
+
+    return {"sections": result_sections}
+
+
+# ---------------------------------------------------------------------------
+# PDF template path resolver
+# ---------------------------------------------------------------------------
+
+_PDFS_DIR = Path(__file__).parent / "pdfs"
+
+
+def get_pdf_template_path(form_key: str, lang: str = "en") -> Path | None:
+    """
+    Resolve the path to a pre-bundled blank PDF for a known form.
+
+    Returns None if the form key is unknown or the PDF file does not exist.
+    """
+    form_def = get_form_by_key(form_key)
+    if not form_def:
+        return None
+
+    stem = form_def.get("pdf", {}).get(lang)
+    if not stem:
+        # Fall back to any available language
+        pdf_map = form_def.get("pdf", {})
+        stem = next(iter(pdf_map.values()), None) if pdf_map else None
+    if not stem:
+        return None
+
+    pdf_path = _PDFS_DIR / f"{stem}.pdf"
+    return pdf_path if pdf_path.exists() else None
+
+
 def format_definitions_for_prompt(
     form_def: dict[str, Any],
     role: str | None = None,

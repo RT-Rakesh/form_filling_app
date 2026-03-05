@@ -66,6 +66,7 @@ from form_definitions import (
     format_single_group_for_prompt,
     _section_fields,
     _field_question,
+    get_form_by_key,
 )
 
 
@@ -1791,6 +1792,7 @@ async def run_agent_stream(
     context_files: list | None = None,
     anthropic_api_key: str | None = None,   # kept for API compat, not used with Bedrock
     original_filename: str | None = None,
+    form_key: str | None = None,            # Pre-defined form key — skips filename matching
 ):
     """
     Run the form-filling agent via AWS Bedrock and yield streaming events.
@@ -1842,11 +1844,30 @@ async def run_agent_stream(
         session.context_files = context_files
 
     # ── Match against known form definitions ──────────────────────────────
-    if not is_continuation and original_filename:
+    if not is_continuation and form_key:
+        # Catalog-based flow: load definition directly by key (no filename matching)
+        print(f"[Agent Stream] Catalog flow — loading form by key: '{form_key}'")
+        form_def = get_form_by_key(form_key)
+        if form_def:
+            session.form_definition = form_def
+            session.field_descriptions = get_field_descriptions(form_def)
+            session.group_order = get_group_order(form_def)
+            session.current_group_index = 0
+            session.completed_groups = []
+            session.skipped_groups = []
+            session.group_mode = True
+            print(f"[Agent Stream] Group mode ON — {len(session.group_order)} groups")
+            yield {
+                "type": "status",
+                "message": f"Recognized form: {form_def.get('title', {}).get('en', form_key)}",
+            }
+        else:
+            print(f"[Agent Stream] ERROR: form_key '{form_key}' not found in definitions")
+    elif not is_continuation and original_filename:
         print(f"[Agent Stream] Trying to match filename: '{original_filename}'")
         match = match_form_by_filename(original_filename)
         if match:
-            form_key, form_def = match
+            matched_form_key, form_def = match
             session.form_definition = form_def
             session.field_descriptions = get_field_descriptions(form_def)
             # Initialise group-by-group tracking
@@ -1858,7 +1879,7 @@ async def run_agent_stream(
             print(f"[Agent Stream] Group mode ON — {len(session.group_order)} groups")
             yield {
                 "type": "status",
-                "message": f"Recognized form: {form_def.get('title', {}).get('en', form_key)}",
+                "message": f"Recognized form: {form_def.get('title', {}).get('en', matched_form_key)}",
             }
         else:
             print(f"[Agent Stream] No form definition matched for '{original_filename}' — using standard flow")
@@ -1872,7 +1893,7 @@ async def run_agent_stream(
         print(f"[Agent Stream] Recovery — re-matching form from '{original_filename}'")
         match = match_form_by_filename(original_filename)
         if match:
-            form_key, form_def = match
+            matched_form_key, form_def = match
             session.form_definition = form_def
             session.field_descriptions = get_field_descriptions(form_def)
             session.group_order = get_group_order(form_def)
@@ -1916,7 +1937,7 @@ async def run_agent_stream(
             )
             yield {
                 "type": "status",
-                "message": f"Resumed form: {form_def.get('title', {}).get('en', form_key)} — continuing from where you left off",
+                "message": f"Resumed form: {form_def.get('title', {}).get('en', matched_form_key)} — continuing from where you left off",
             }
         else:
             print(f"[Agent Stream] Recovery failed — no form matched for '{original_filename}'")

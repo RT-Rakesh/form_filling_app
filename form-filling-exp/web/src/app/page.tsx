@@ -1,8 +1,8 @@
 'use client';
 
 import { useState, useCallback, useEffect } from 'react';
-import { ChatMessage, FormField, PdfDisplayMode, StreamEvent, AgentLogEntry, GroupProgress } from '@/types';
-import { analyzePdf, streamAgentFill, hexToBytes, getSessionPdf, getSessionOriginalPdf, streamParseFiles, getSessionContextFiles } from '@/lib/api';
+import { ChatMessage, FormField, PdfDisplayMode, StreamEvent, AgentLogEntry, GroupProgress, CatalogForm, FormFieldsStructure } from '@/types';
+import { streamAgentFill, hexToBytes, getSessionPdf, getSessionOriginalPdf, streamParseFiles, getSessionContextFiles, fetchFormPdf, fetchFormFields } from '@/lib/api';
 import { ContextFile, ParseProgress } from '@/components/ContextFilesUpload';
 import {
   createSession,
@@ -12,7 +12,7 @@ import {
   saveSessionToStorage,
   loadSessionFromStorage,
 } from '@/lib/session';
-import LeftPanel from '@/components/LeftPanel';
+import LeftPanel, { LeftPanelView } from '@/components/LeftPanel';
 import ChatPanel from '@/components/ChatPanel';
 import ApiKeyGate, { clearStoredApiKeys } from '@/components/ApiKeyGate';
 
@@ -27,64 +27,46 @@ export default function Home() {
   const [file, setFile] = useState<File | null>(null);
   const [fields, setFields] = useState<FormField[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [originalPdfBytes, setOriginalPdfBytes] = useState<Uint8Array | null>(null);  // For restored sessions
+  const [originalPdfBytes, setOriginalPdfBytes] = useState<Uint8Array | null>(null);
   const [filledPdfBytes, setFilledPdfBytes] = useState<Uint8Array | null>(null);
   const [pdfDisplayMode, setPdfDisplayMode] = useState<PdfDisplayMode>('original');
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
-  // Track applied edits for multi-turn conversations
   const [appliedEdits, setAppliedEdits] = useState<Record<string, unknown> | null>(null);
-  // Track agent session ID for resuming conversations (Claude SDK session)
   const [agentSessionId, setAgentSessionId] = useState<string | null>(null);
-  // Track user session ID for backend state isolation (concurrent user support)
   const [userSessionId, setUserSessionId] = useState<string | null>(null);
-  // Context files for the agent
   const [contextFiles, setContextFiles] = useState<ContextFile[]>([]);
   const [isUploadingContext, setIsUploadingContext] = useState(false);
   const [parseProgress, setParseProgress] = useState<ParseProgress | null>(null);
-  // Suggested action buttons shown in chat (e.g., "Help me fill this form")
   const [suggestedActions, setSuggestedActions] = useState<string[]>([]);
-  // Group-by-group progress tracking
   const [groupProgress, setGroupProgress] = useState<GroupProgress | null>(null);
-  // Tracks whether the first agent turn has completed (for continuation detection)
-  // In Bedrock mode agentSessionId is always null, so we use this flag instead
   const [agentStarted, setAgentStarted] = useState(false);
+
+  // ── Form catalog state ──
+  const [leftPanelView, setLeftPanelView] = useState<LeftPanelView>('catalog');
+  const [selectedForm, setSelectedForm] = useState<CatalogForm | null>(null);
+  const [selectedLang, setSelectedLang] = useState<string>('en');
+  const [formFieldsStructure, setFormFieldsStructure] = useState<FormFieldsStructure | null>(null);
 
   // Initialize session from URL or create new one
   useEffect(() => {
     const urlSessionId = getSessionIdFromUrl();
 
     if (urlSessionId) {
-      // Try to load existing session
       const stored = loadSessionFromStorage(urlSessionId);
-      console.log('[DEBUG] Loading session from storage:', {
-        urlSessionId,
-        stored: stored ? { hasFields: stored.fields?.length, hasMessages: stored.messages?.length, userSessionId: stored.userSessionId } : null,
-      });
       if (stored) {
         setSessionId(urlSessionId);
         setFields(stored.fields || []);
         setMessages(stored.messages || []);
 
-        // If we have a userSessionId, try to fetch both PDFs from backend
         if (stored.userSessionId) {
-          console.log('[DEBUG] Fetching PDFs from backend for userSessionId:', stored.userSessionId);
           setUserSessionId(stored.userSessionId);
-
-          // Fetch both original and filled PDFs and context files in parallel
           Promise.all([
             getSessionPdf(stored.userSessionId),
             getSessionOriginalPdf(stored.userSessionId),
             getSessionContextFiles(stored.userSessionId),
           ]).then(([filledBytes, originalBytes, contextFilesData]) => {
-            console.log('[DEBUG] Session fetch results:', {
-              hasFilledBytes: !!filledBytes,
-              filledSize: filledBytes?.length,
-              hasOriginalBytes: !!originalBytes,
-              originalSize: originalBytes?.length,
-              contextFilesCount: contextFilesData?.length,
-            });
             if (filledBytes) {
               setFilledPdfBytes(filledBytes);
               setPdfDisplayMode('filled');
@@ -99,16 +81,19 @@ export default function Home() {
                 was_parsed: f.was_parsed,
               })));
             }
+            // If we have PDF bytes, we were in the filling state
+            if (filledBytes || originalBytes) {
+              setLeftPanelView('filling');
+              setAgentStarted(true);
+            }
           });
         }
       } else {
-        // Session not found, create new one
         const session = createSession();
         setSessionId(session.id);
         setSessionIdInUrl(session.id);
       }
     } else {
-      // No session in URL, create new one
       const session = createSession();
       setSessionId(session.id);
       setSessionIdInUrl(session.id);
@@ -132,63 +117,65 @@ export default function Home() {
     }
   }, [sessionId, fields, messages, file, filledPdfBytes, isProcessing, userSessionId]);
 
-  // Handle file selection and analysis
-  const handleFileSelect = useCallback(async (selectedFile: File | null) => {
-    if (!selectedFile) {
-      setFile(null);
-      setFields([]);
-      setOriginalPdfBytes(null);  // Clear restored original PDF
-      setFilledPdfBytes(null);
-      setPdfDisplayMode('original');
-      setAppliedEdits(null);  // Clear edits when resetting
-      setAgentSessionId(null);  // Clear agent session when resetting
-      setUserSessionId(null);  // Clear user session when resetting
-      setContextFiles([]);  // Clear context files when resetting
-      setAgentStarted(false);  // Reset agent started flag
-      setGroupProgress(null);  // Clear group progress
-      return;
-    }
+  // ── Form catalog handlers ──
 
-    setFile(selectedFile);
-    setOriginalPdfBytes(null);  // Clear restored original PDF for new file
-    setFilledPdfBytes(null);
-    setPdfDisplayMode('original');
-    setAppliedEdits(null);  // Clear edits for new file
-    setAgentSessionId(null);  // Clear agent session for new file
-    setUserSessionId(null);  // Clear user session for new file
-    setContextFiles([]);  // Clear context files for new file
-    setAgentStarted(false);  // Reset agent started flag
-    setGroupProgress(null);  // Clear group progress
+  const handleSelectForm = useCallback(async (form: CatalogForm, lang: string) => {
+    setSelectedForm(form);
+    setSelectedLang(lang);
+    setLeftPanelView('summary');
     setIsAnalyzing(true);
 
     try {
-      const result = await analyzePdf(selectedFile);
-      setFields(result.fields);
-
-      // Add system message about detected fields
-      if (result.field_count > 0) {
-        setMessages((prev) => [
-          ...prev,
-          createMessage('system', `Detected ${result.field_count} fillable fields in the PDF`),
-        ]);
-        // Show suggested action button instead of auto-sending
-        setSuggestedActions(['Help me fill this form']);
-      } else {
-        setMessages((prev) => [
-          ...prev,
-          createMessage('system', 'No fillable form fields detected. Make sure this is a PDF with AcroForm fields.'),
-        ]);
-      }
+      // Fetch blank PDF and field structure in parallel
+      const [pdfBytes, fieldsData] = await Promise.all([
+        fetchFormPdf(form.key, lang),
+        fetchFormFields(form.key),
+      ]);
+      setOriginalPdfBytes(pdfBytes);
+      setFormFieldsStructure(fieldsData);
     } catch (error) {
-      console.error('Analysis error:', error);
+      console.error('Error loading form:', error);
       setMessages((prev) => [
         ...prev,
-        createMessage('system', `Error analyzing PDF: ${error instanceof Error ? error.message : 'Unknown error'}`),
+        createMessage('system', `Error loading form: ${error instanceof Error ? error.message : 'Unknown error'}`),
       ]);
     } finally {
       setIsAnalyzing(false);
     }
   }, []);
+
+  const handleBackToCatalog = useCallback(() => {
+    setSelectedForm(null);
+    setSelectedLang('en');
+    setLeftPanelView('catalog');
+    setOriginalPdfBytes(null);
+    setFilledPdfBytes(null);
+    setFormFieldsStructure(null);
+    setMessages([]);
+    setAppliedEdits(null);
+    setAgentSessionId(null);
+    setUserSessionId(null);
+    setContextFiles([]);
+    setAgentStarted(false);
+    setGroupProgress(null);
+    setFields([]);
+    setFile(null);
+    setPdfDisplayMode('original');
+    setSuggestedActions([]);
+  }, []);
+
+  const handleStartFilling = useCallback(() => {
+    setLeftPanelView('filling');
+    // Add system message
+    if (selectedForm) {
+      const title = selectedLang === 'fr' ? selectedForm.title.fr : selectedForm.title.en;
+      setMessages([
+        createMessage('system', `Ready to fill: ${title}. The system will guide you through ${selectedForm.sections.length} sections.`),
+      ]);
+      // Auto-start: send the first message to kick off the agent
+      setSuggestedActions(['Help me fill this form']);
+    }
+  }, [selectedForm, selectedLang]);
 
   // Handle parsing context files
   const handleParseFiles = useCallback(
@@ -196,8 +183,6 @@ export default function Home() {
       setIsUploadingContext(true);
       setParseProgress(null);
 
-      // Generate a userSessionId if one doesn't exist yet
-      // This ensures context files can be stored in the backend session
       let currentUserSessionId = userSessionId;
       if (!currentUserSessionId) {
         currentUserSessionId = generateId() + '-' + Date.now();
@@ -219,12 +204,11 @@ export default function Home() {
           }
 
           if (event.type === 'error' && event.error) {
-            // Show error message to user
             setMessages((prev) => [
               ...prev,
               createMessage('system', `Error: ${event.error}`),
             ]);
-            return; // Stop processing
+            return;
           }
 
           if (event.type === 'complete' && event.results) {
@@ -240,7 +224,6 @@ export default function Home() {
           }
         }
 
-        // Add new files to existing context files
         setContextFiles((prev) => [...prev, ...results]);
       } catch (error) {
         console.error('Parse files error:', error);
@@ -259,10 +242,10 @@ export default function Home() {
   // Handle sending a chat message
   const handleSendMessage = useCallback(
     async (content: string) => {
-      if (!file) {
+      if (!selectedForm && !file) {
         setMessages((prev) => [
           ...prev,
-          createMessage('system', 'Please upload a PDF first'),
+          createMessage('system', 'Please select a form first'),
         ]);
         return;
       }
@@ -280,15 +263,12 @@ export default function Home() {
 
       setIsProcessing(true);
       setStatusMessage('Starting agent...');
-      setSuggestedActions([]); // Clear suggested actions when sending
+      setSuggestedActions([]);
 
-      // Determine if this is a continuation.
-      // In Bedrock mode agentSessionId is always null, so we rely on
-      // agentStarted which is set to true after the first successful turn.
       const isContinuation = agentStarted;
 
       let finalContent = '';
-      let lastAssistantText = ''; // Claude's actual response text
+      let lastAssistantText = '';
       let appliedCount = 0;
       let newAppliedEdits: Record<string, unknown> | null = null;
       let newAgentSessionId: string | null = null;
@@ -297,13 +277,15 @@ export default function Home() {
 
       try {
         for await (const event of streamAgentFill({
-          file,
+          file: file || undefined,
           instructions: content,
           filledPdfBytes: isContinuation ? filledPdfBytes : null,
           isContinuation,
           previousEdits: appliedEdits,
           resumeSessionId: agentSessionId,
           userSessionId: userSessionId,
+          formKey: selectedForm?.key || null,
+          lang: selectedLang,
         })) {
           const logEntry = createLogEntry(event);
 
@@ -315,7 +297,6 @@ export default function Home() {
                 ? [...(m.agentLog || []), logEntry]
                 : m.agentLog;
 
-              // Update status message for UI
               if (logEntry) {
                 setStatusMessage(logEntry.content);
               }
@@ -327,34 +308,26 @@ export default function Home() {
             })
           );
 
-          // Capture Claude's last spoken text so we can show it in the chat bubble
           if (event.type === 'assistant' && event.text) {
             lastAssistantText = event.text;
           }
 
-          // Handle special events
           if (event.type === 'complete') {
             appliedCount = event.applied_count || 0;
-            // Track all applied edits for multi-turn
             if (event.applied_edits) {
               newAppliedEdits = event.applied_edits;
             }
-            // Track agent session ID for resuming conversations
             if (event.session_id) {
               newAgentSessionId = event.session_id;
             }
-            // Track user session ID for backend state isolation
             if (event.user_session_id) {
               newUserSessionId = event.user_session_id;
             }
-            // Update group progress from complete event
             if (event.group_progress) {
               setGroupProgress(event.group_progress);
             }
-            // Mark agent as started so subsequent messages are treated as continuations
             setAgentStarted(true);
             const totalEdits = newAppliedEdits ? Object.keys(newAppliedEdits).length : appliedCount;
-            // Prefer Claude's actual response text; fall back to a generic summary
             if (lastAssistantText) {
               finalContent = lastAssistantText;
             } else if (isContinuation) {
@@ -372,16 +345,11 @@ export default function Home() {
           }
 
           if (event.type === 'error') {
-            // Only use the error as the chat bubble if Claude hasn't already spoken.
-            // When the agent is conversing (asking for info), there may be
-            // infrastructure-level "errors" (e.g., no PDF generated yet) that
-            // should not overwrite Claude's useful response.
             if (!lastAssistantText) {
               finalContent = event.error || 'An error occurred';
             }
           }
 
-          // Handle group progress events
           if (event.type === 'group_progress') {
             setGroupProgress({
               current_group_index: event.current_group_index ?? 0,
@@ -393,27 +361,16 @@ export default function Home() {
           }
         }
 
-        // Update applied edits after successful completion
         if (newAppliedEdits) {
           setAppliedEdits(newAppliedEdits);
         }
 
-        // Update agent session ID for multi-turn conversations
         if (newAgentSessionId) {
           setAgentSessionId(newAgentSessionId);
         }
 
-        // Update user session ID for backend state isolation
-        // IMPORTANT: Save to localStorage immediately to ensure it persists even if the tab is closed quickly
         if (newUserSessionId) {
-          console.log('[DEBUG] Saving userSessionId to localStorage:', {
-            sessionId,
-            newUserSessionId,
-            hasFields: fields.length,
-          });
           setUserSessionId(newUserSessionId);
-          // Immediate save to localStorage to prevent data loss on quick tab close
-          // Use newFilledPdfBytes since state updates are async
           saveSessionToStorage(
             {
               id: sessionId,
@@ -427,7 +384,6 @@ export default function Home() {
           );
         }
 
-        // Mark assistant message as complete
         setMessages((prev) =>
           prev.map((m) =>
             m.id === assistantMessage.id
@@ -468,7 +424,7 @@ export default function Home() {
         setStatusMessage('');
       }
     },
-    [file, filledPdfBytes, appliedEdits, agentSessionId, userSessionId, sessionId, fields, messages]
+    [file, filledPdfBytes, appliedEdits, agentSessionId, userSessionId, sessionId, fields, messages, selectedForm, selectedLang, agentStarted]
   );
 
   // Handler for suggested action button clicks
@@ -485,20 +441,23 @@ export default function Home() {
     setLlamaApiKey(llama || null);
   }, []);
 
+  // Chat input disabled until filling starts; context upload allowed in summary
+  const chatInputDisabled = leftPanelView !== 'filling';
+
   return (
     <ApiKeyGate onApiKeysValidated={handleApiKeysValidated}>
     <div className="h-screen flex flex-col bg-background">
       {/* Header */}
       <header className="flex-shrink-0 px-6 py-3 border-b border-border flex items-center justify-between">
         <div className="flex items-center gap-3">
-          <img
-            src="/llamaindex-logo.png"
-            alt="LlamaIndex"
-            className="w-8 h-8 rounded-lg"
-          />
+          <div className="w-8 h-8 rounded-lg bg-accent/10 flex items-center justify-center">
+            <svg className="w-5 h-5 text-accent" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+            </svg>
+          </div>
           <div>
             <h1 className="text-sm font-semibold">Form Filler</h1>
-            <p className="text-xs text-foreground-muted">AI-powered PDF form completion by LlamaIndex</p>
+            <p className="text-xs text-foreground-muted">AI-powered PDF form completion</p>
           </div>
         </div>
 
@@ -531,16 +490,22 @@ export default function Home() {
 
       {/* Main content */}
       <main className="flex-1 flex overflow-hidden">
-        {/* Left panel - PDF upload and preview */}
+        {/* Left panel */}
         <div className="w-1/2 border-r border-border flex flex-col overflow-hidden">
           <LeftPanel
+            view={leftPanelView}
+            onSelectForm={handleSelectForm}
+            selectedForm={selectedForm}
+            selectedLang={selectedLang}
+            onStartFilling={handleStartFilling}
+            onBackToCatalog={handleBackToCatalog}
             file={file}
-            onFileSelect={handleFileSelect}
-            fields={fields}
             originalPdfBytes={originalPdfBytes}
             filledPdfBytes={filledPdfBytes}
             pdfDisplayMode={pdfDisplayMode}
             onPdfDisplayModeChange={setPdfDisplayMode}
+            formFieldsStructure={formFieldsStructure}
+            appliedEdits={appliedEdits}
             isAnalyzing={isAnalyzing}
             isProcessing={isProcessing}
           />
@@ -552,7 +517,7 @@ export default function Home() {
             messages={messages}
             onSendMessage={handleSendMessage}
             isProcessing={isProcessing}
-            disabled={!file || fields.length === 0}
+            disabled={chatInputDisabled}
             statusMessage={statusMessage}
             contextFiles={contextFiles}
             onContextFilesChange={setContextFiles}
@@ -562,6 +527,10 @@ export default function Home() {
             suggestedActions={suggestedActions}
             onSuggestedAction={handleSuggestedAction}
             groupProgress={groupProgress}
+            selectedForm={selectedForm}
+            selectedLang={selectedLang}
+            onStartFilling={handleStartFilling}
+            onBackToCatalog={handleBackToCatalog}
           />
         </div>
       </main>

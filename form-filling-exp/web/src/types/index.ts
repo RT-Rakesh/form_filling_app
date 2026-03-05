@@ -9,6 +9,47 @@ export interface FormField {
   options?: string[] | null;
 }
 
+// ── Form Catalog Types ─────────────────────────────────────────────────────
+
+export interface CatalogFormSection {
+  key: string;
+  label: string;
+  instruction: string;
+  optional: boolean;
+  select_one: boolean;
+  field_count: number;
+}
+
+export interface CatalogForm {
+  key: string;
+  title: { en: string; fr: string };
+  pdf: { en: string; fr: string };
+  meta: { version: string; effective_year: number; source_url: string };
+  sections: CatalogFormSection[];
+  total_fields: number;
+}
+
+// Field structure returned by GET /forms/{key}/fields
+export interface FieldDef {
+  label: { en?: string; fr?: string };
+  type: string;
+  required: boolean;
+  auto?: boolean;
+}
+
+export interface FieldSectionDef {
+  label: string;
+  instruction: string;
+  optional: boolean;
+  select_one: boolean;
+  fields?: Record<string, FieldDef>;
+  options?: Record<string, { label: { en?: string; fr?: string }; fields: Record<string, FieldDef> }>;
+}
+
+export interface FormFieldsStructure {
+  sections: Record<string, FieldSectionDef>;
+}
+
 export interface AnalyzeResponse {
   success: boolean;
   message: string;

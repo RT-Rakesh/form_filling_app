@@ -464,13 +464,15 @@ import asyncio
 
 @app.post("/fill-agent-stream")
 async def fill_pdf_agent_stream(
-    file: UploadFile = File(...),
+    file: UploadFile = File(None),
     instructions: str = Form(...),
     max_iterations: int = Form(20),
     is_continuation: bool = Form(False),
     previous_edits: Optional[str] = Form(None),  # JSON string of field_id -> value
     resume_session_id: Optional[str] = Form(None),  # Session ID from previous turn
     user_session_id: Optional[str] = Form(None),  # Unique ID for this user's form-filling session
+    form_key: Optional[str] = Form(None),   # Pre-defined form key (from catalog)
+    lang: Optional[str] = Form("en"),       # Language for pre-bundled PDF (en/fr)
 ):
     """
     Fill a PDF form using agent mode with real-time streaming.
@@ -498,17 +500,32 @@ async def fill_pdf_agent_stream(
     - pdf_ready: Final summary with filled PDF (hex-encoded)
     - error: Error occurred
     """
-    if not file.filename.lower().endswith('.pdf'):
-        async def error_stream():
-            yield f"data: {json.dumps({'type': 'error', 'error': 'File must be a PDF'})}\n\n"
-        return StreamingResponse(
-            error_stream(),
-            media_type="text/event-stream"
-        )
-    
-    # Agent is always available with Bedrock backend
+    # Resolve PDF bytes: either from uploaded file or pre-bundled template
+    pdf_bytes: bytes | None = None
+    resolved_filename: str | None = None
 
-    pdf_bytes = await file.read()
+    if form_key and not is_continuation:
+        # Catalog-based flow: load blank PDF from pre-bundled templates
+        pdf_path = get_pdf_template_path(form_key, lang or "en")
+        if not pdf_path:
+            async def error_stream():
+                yield f"data: {json.dumps({'type': 'error', 'error': f'PDF template not found for form: {form_key}'})}\n\n"
+            return StreamingResponse(error_stream(), media_type="text/event-stream")
+        pdf_bytes = pdf_path.read_bytes()
+        resolved_filename = pdf_path.name  # e.g. TAL_806A_E.pdf
+    elif file and file.filename:
+        if not file.filename.lower().endswith('.pdf'):
+            async def error_stream():
+                yield f"data: {json.dumps({'type': 'error', 'error': 'File must be a PDF'})}\n\n"
+            return StreamingResponse(error_stream(), media_type="text/event-stream")
+        pdf_bytes = await file.read()
+        resolved_filename = file.filename
+    else:
+        async def error_stream():
+            yield f"data: {json.dumps({'type': 'error', 'error': 'Either file or form_key is required'})}\n\n"
+        return StreamingResponse(error_stream(), media_type="text/event-stream")
+
+    # Agent is always available with Bedrock backend
     
     # Parse previous_edits JSON if provided
     parsed_previous_edits = None
@@ -551,7 +568,8 @@ async def fill_pdf_agent_stream(
                 user_session_id=user_session_id,
                 original_pdf_bytes=pdf_bytes if not is_continuation else None,
                 anthropic_api_key=None,
-                original_filename=file.filename,
+                original_filename=resolved_filename,
+                form_key=form_key,
             ):
                 message_count += 1
                 # Convert message to JSON and send as SSE
@@ -631,6 +649,53 @@ async def get_config():
     return {
         "llama_cloud_key_configured": bool(os.environ.get("LLAMA_CLOUD_API_KEY", "").strip()),
     }
+
+
+# ============================================================================
+# Form Catalog Endpoints
+# ============================================================================
+
+from form_definitions import (
+    get_form_catalog, get_form_by_key, get_form_fields_structured,
+    get_pdf_template_path,
+)
+
+
+@app.get("/forms")
+async def list_forms():
+    """Return a catalog of all available pre-defined forms."""
+    return get_form_catalog()
+
+
+@app.get("/forms/{form_key}/pdf")
+async def get_form_pdf(form_key: str, lang: str = "en"):
+    """
+    Serve the pre-bundled blank PDF for a known form.
+
+    Query params:
+        lang: "en" or "fr" (default "en")
+    """
+    pdf_path = get_pdf_template_path(form_key, lang)
+    if not pdf_path:
+        raise HTTPException(404, f"PDF not found for form '{form_key}' (lang={lang})")
+    return FileResponse(
+        pdf_path,
+        media_type="application/pdf",
+        filename=pdf_path.name,
+    )
+
+
+@app.get("/forms/{form_key}/fields")
+async def get_form_fields(form_key: str):
+    """
+    Return the full field structure for a form, grouped by section.
+
+    Used by the frontend sidebar to render the field list without PDF parsing.
+    """
+    form_def = get_form_by_key(form_key)
+    if not form_def:
+        raise HTTPException(404, f"Form not found: '{form_key}'")
+    return get_form_fields_structured(form_def)
 
 
 @app.post("/parse-files")

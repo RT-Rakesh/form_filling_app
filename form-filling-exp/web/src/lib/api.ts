@@ -1,6 +1,29 @@
-import { AnalyzeResponse, StreamEvent } from '@/types';
+import { AnalyzeResponse, StreamEvent, CatalogForm, FormFieldsStructure } from '@/types';
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+
+// ============================================================================
+// Form Catalog API
+// ============================================================================
+
+export async function fetchForms(): Promise<CatalogForm[]> {
+  const response = await fetch(`${API_BASE}/forms`);
+  if (!response.ok) throw new Error('Failed to fetch forms catalog');
+  return response.json();
+}
+
+export async function fetchFormPdf(formKey: string, lang: string = 'en'): Promise<Uint8Array> {
+  const response = await fetch(`${API_BASE}/forms/${encodeURIComponent(formKey)}/pdf?lang=${lang}`);
+  if (!response.ok) throw new Error(`Failed to fetch PDF for form: ${formKey}`);
+  const arrayBuffer = await response.arrayBuffer();
+  return new Uint8Array(arrayBuffer);
+}
+
+export async function fetchFormFields(formKey: string): Promise<FormFieldsStructure> {
+  const response = await fetch(`${API_BASE}/forms/${encodeURIComponent(formKey)}/fields`);
+  if (!response.ok) throw new Error(`Failed to fetch fields for form: ${formKey}`);
+  return response.json();
+}
 
 // ============================================================================
 // API Key Validation
@@ -58,32 +81,40 @@ export async function analyzePdf(file: File): Promise<AnalyzeResponse> {
 }
 
 export interface StreamAgentFillOptions {
-  file: File;
+  file?: File | null;
   instructions: string;
   filledPdfBytes?: Uint8Array | null;  // Use filled PDF for continuations
   isContinuation?: boolean;
   previousEdits?: Record<string, unknown> | null;
   resumeSessionId?: string | null;  // Agent session ID to resume conversation context
   userSessionId?: string | null;  // User's form-filling session ID (for concurrent user support)
+  formKey?: string | null;  // Pre-defined form key from catalog
+  lang?: string | null;     // Language for pre-bundled PDF (en/fr)
 }
 
 export async function* streamAgentFill(
   options: StreamAgentFillOptions
 ): AsyncGenerator<StreamEvent> {
-  const { file, instructions, filledPdfBytes, isContinuation, previousEdits, resumeSessionId, userSessionId } = options;
+  const { file, instructions, filledPdfBytes, isContinuation, previousEdits, resumeSessionId, userSessionId, formKey, lang } = options;
 
   const formData = new FormData();
 
   // For continuations, use the filled PDF bytes instead of original file
   if (isContinuation && filledPdfBytes) {
     const filledBlob = new Blob([new Uint8Array(filledPdfBytes)], { type: 'application/pdf' });
-    formData.append('file', filledBlob, file.name);
-  } else {
+    formData.append('file', filledBlob, file?.name || 'form.pdf');
+  } else if (file) {
     formData.append('file', file);
   }
+  // If neither file nor filledPdfBytes: form_key flow — backend loads blank PDF
 
   formData.append('instructions', instructions);
   formData.append('is_continuation', String(isContinuation || false));
+
+  if (formKey) {
+    formData.append('form_key', formKey);
+    formData.append('lang', lang || 'en');
+  }
 
   if (previousEdits) {
     formData.append('previous_edits', JSON.stringify(previousEdits));
